@@ -67,6 +67,9 @@ function AppContent() {
   const dismissMigrationNotes = useAppStore((state) => state.dismissMigrationNotes)
   const handleWorkspaceUpdate = useAppStore((state) => state.handleWorkspaceUpdate)
   const sidebarCollapsed = useAppStore((state) => state.sidebarCollapsed)
+  const importWorkspaces = useAppStore((state) => state.importWorkspaces)
+  const lastActionError = useAppStore((state) => state.lastActionError)
+  const clearActionError = useAppStore((state) => state.clearActionError)
   const selectedWorkspace = useSelectedWorkspace()
   const hasBridge = typeof window.workspaceApi !== 'undefined'
 
@@ -123,14 +126,13 @@ function AppContent() {
         <div className="boot-mark">
           <AppLogo />
         </div>
-        <h1>Loading your workspace deck…</h1>
+        <h1>Loading workspaces…</h1>
       </div>
     )
   }
 
   return (
       <div className={`shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
-        <div className="backdrop-lines" />
         <Sidebar />
         {migrationNotes.length > 0 && (
           <aside className="migration-banner" role="status" aria-label="Workspace group updates">
@@ -142,12 +144,19 @@ function AppContent() {
           <WorkspacePanel workspace={selectedWorkspace} />
         ) : (
           <main className="workspace-shell empty-panel">
-            <p className="eyebrow">No workspace selected</p>
-            <h2>Import a workspace to start a console deck.</h2>
+            <h2>No workspace selected</h2>
             <p>
-              Pull in a folder directly or scan a parent directory. Scripts, git state, and terminal tabs will
-              populate once a workspace is added.
+              Add one or more project folders. Their scripts, git checkouts, and consoles will show up here.
             </p>
+            {lastActionError && (
+              <div className="empty-panel-error" role="alert">
+                <span>{lastActionError}</span>
+                <button type="button" onClick={clearActionError}>Dismiss</button>
+              </div>
+            )}
+            <button type="button" className="solid" onClick={() => { void importWorkspaces('folders') }}>
+              Add folders
+            </button>
           </main>
         )}
         <ImportDrawer />

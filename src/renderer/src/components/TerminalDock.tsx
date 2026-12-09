@@ -1,6 +1,6 @@
 import { visibleConsoleSessions } from '@shared/navigation'
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from 'react'
-import { Clipboard, Maximize2, Minimize2, OctagonX, Pencil, Pin, Play, Search, Square, Trash2, X } from 'lucide-react'
+import { Clipboard, Maximize2, Minimize2, Pencil, Pin, Play, Search, Square, Trash2, X } from 'lucide-react'
 import type { WorkspaceRecord, TerminalSession } from '@shared/types'
 import {
   listWorkspaceWorktrees,
@@ -220,7 +220,7 @@ export function TerminalDock({ workspace }: { workspace: WorkspaceRecord }) {
         icon: <Trash2 {...menuIconProps} />,
         danger: true,
         onSelect: () => {
-          if (!window.confirm(`Remove console "${session.title}" from the deck?`)) return
+          if (!window.confirm(`Remove console "${session.title}"?`)) return
           void removeTerminal(session.id)
         }
       }
@@ -267,8 +267,10 @@ export function TerminalDock({ workspace }: { workspace: WorkspaceRecord }) {
     <section className={`terminal-dock ${consoleFullscreen ? 'terminal-dock-fullscreen' : ''}`}>
       <div className="section-head terminal-dock-head">
         <div>
-          <h2>Console Deck</h2>
-          <span>{terminals.length} tabs{pinnedCount > 0 ? `, ${pinnedCount} pinned` : ''}</span>
+          <h2>Consoles</h2>
+          <span>
+            {terminals.length} open{pinnedCount > 0 ? `, ${pinnedCount} pinned` : ''}
+          </span>
         </div>
         <div className="terminal-dock-head-actions">
           <button
@@ -298,12 +300,12 @@ export function TerminalDock({ workspace }: { workspace: WorkspaceRecord }) {
           <button
             type="button"
             className="terminal-dock-head-button danger"
-            title="Stop every running console in the workspace"
+            title="Stop every running console, in every workspace"
             disabled={workspaceRunningCount === 0}
             onClick={() => {
               if (
                 !window.confirm(
-                  `Stop all ${workspaceRunningCount} running console${workspaceRunningCount === 1 ? '' : 's'} across the workspace?`
+                  `Stop all ${workspaceRunningCount} running console${workspaceRunningCount === 1 ? '' : 's'}, in every workspace?`
                 )
               ) {
                 return
@@ -311,8 +313,8 @@ export function TerminalDock({ workspace }: { workspace: WorkspaceRecord }) {
               void stopAllTerminals()
             }}
           >
-            <OctagonX {...dockIconProps} />
-            <span>Kill all</span>
+            <Square {...dockIconProps} />
+            <span>Stop all</span>
           </button>
         </div>
       </div>
@@ -404,7 +406,7 @@ export function TerminalDock({ workspace }: { workspace: WorkspaceRecord }) {
                 aria-label={`Remove ${session.title}`}
                 title="Remove console"
                 onClick={() => {
-                  if (!window.confirm(`Remove console "${session.title}" from the deck?`)) return
+                  if (!window.confirm(`Remove console "${session.title}"?`)) return
                   void removeTerminal(session.id)
                 }}
               >
@@ -462,9 +464,12 @@ export function TerminalDock({ workspace }: { workspace: WorkspaceRecord }) {
               </button>
               <button
                 type="button"
+                className="icon-button terminal-toolbar-icon"
+                aria-label="Rename"
+                title="Rename console"
                 onClick={() => startRename(activeSession)}
               >
-                Rename
+                <Pencil className="toolbar-glyph" {...dockIconProps} />
               </button>
               <button
                 type="button"
@@ -504,8 +509,8 @@ export function TerminalDock({ workspace }: { workspace: WorkspaceRecord }) {
         </>
       ) : (
         <div className="terminal-empty">
-          <strong>{consoleTabFilter === 'worktree' ? 'No consoles in this worktree.' : 'No console running.'}</strong>
-          <p>{consoleTabFilter === 'worktree' ? 'Launch a command here or switch to All worktrees.' : 'Launch a dev script and its output will stay centered here.'}</p>
+          <strong>{consoleTabFilter === 'worktree' ? 'No consoles in this worktree.' : 'No consoles yet.'}</strong>
+          <p>{consoleTabFilter === 'worktree' ? 'Launch a command here or switch to All worktrees.' : (quickLaunch.length > 0 ? 'Run a script from the Scripts panel, or start one below.' : 'Run a script from the Scripts panel to open one.')}</p>
           {quickLaunch.length > 0 && (
             <div className="launch-strip">
               {quickLaunch.map((command) => (

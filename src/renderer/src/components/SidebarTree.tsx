@@ -270,7 +270,7 @@ export function SidebarTree() {
     const index = workspacesInGroup(allWorkspaces, workspace.groupId).findIndex((entry) => entry.id === workspace.id)
     const editing = editor && 'workspaceId' in editor && editor.workspaceId === workspace.id ? editor : null
     const classes = [
-      'sidebar-row-shell project-row-shell',
+      'sidebar-row-shell',
       selectedWorkspaceId === workspace.id ? 'active' : '',
       draggingId === workspace.id ? 'dragging' : '',
       dropKey === key && draggingId !== workspace.id ? 'drop-target' : ''
@@ -325,7 +325,7 @@ export function SidebarTree() {
             >
               <div className="project-row-top">
                 <strong className="project-row-title" title={workspace.name}>{workspace.name}</strong>
-                <span className="project-row-tag">{workspacePackageManager(workspace).toUpperCase()}</span>
+                <span className="project-row-tag">{workspacePackageManager(workspace)}</span>
               </div>
               <p className="project-row-path" title={workspace.rootPath}>{workspace.rootPath}</p>
             </button>
@@ -422,7 +422,7 @@ export function SidebarTree() {
           </button>
         </div>
       </div>
-      <div className={`sidebar-list sidebar-projects${draggingId ? ' is-reordering' : ''}`}>
+      <div className={`sidebar-projects${draggingId ? ' is-reordering' : ''}`}>
         {editor?.kind === 'new-group' && renderNameForm('New group name', 'New group')}
         {sections.map((section) => renderSection(section))}
         {allWorkspaces.length === 0 && (

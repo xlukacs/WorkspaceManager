@@ -26,7 +26,7 @@ export function SettingsDialog() {
       <section className="worktrees-dialog settings-dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title"
         onClick={(event) => event.stopPropagation()} onKeyDown={(event) => { if (event.key === 'Escape') setSettingsOpen(false) }}>
         <header className="worktrees-dialog-head">
-          <div><p className="eyebrow">Preferences</p><h2 id="settings-title">Settings</h2></div>
+          <h2 id="settings-title">Settings</h2>
           <button type="button" autoFocus onClick={() => setSettingsOpen(false)} aria-label="Close settings">Close</button>
         </header>
         <div className="worktrees-dialog-body">

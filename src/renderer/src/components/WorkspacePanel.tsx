@@ -171,7 +171,7 @@ function LinksPanel({ workspace }: { workspace: WorkspaceRecord }) {
   return (
     <div className="links-panel">
       <div className="section-head">
-        <h2>Quick Links</h2>
+        <h2>Links</h2>
         <span>{workspace.quickLinks.length}</span>
       </div>
 
@@ -218,7 +218,7 @@ function LinksPanel({ workspace }: { workspace: WorkspaceRecord }) {
       >
         <input value={label} onChange={(event) => setLabel(event.target.value)} placeholder="Label" />
         <input value={url} onChange={(event) => setUrl(event.target.value)} placeholder="https://…" />
-        <button type="submit">Save link</button>
+        <button type="submit">Add link</button>
       </form>
     </div>
   )
@@ -230,10 +230,8 @@ export function WorkspacePanel({ workspace }: { workspace: WorkspaceRecord }) {
   const savePinnedEndpoints = useAppStore((state) => state.savePinnedEndpoints)
   const togglePinnedEndpoint = useAppStore((state) => state.togglePinnedEndpoint)
   const rescanWorkspace = useAppStore((state) => state.rescanWorkspace)
-  const sidebarCollapsed = useAppStore((state) => state.sidebarCollapsed)
   const consoleFullscreen = useAppStore((state) => state.consoleFullscreen)
   const scriptsPanelOpen = useAppStore((state) => state.scriptsPanelOpen)
-  const toggleSidebar = useAppStore((state) => state.toggleSidebar)
   const toggleScriptsPanel = useAppStore((state) => state.toggleScriptsPanel)
   const activeCheckoutPath = useAppStore((state) => state.getSelectedWorktreePath(workspace.id)) ?? workspace.rootPath
   const hasGit =
@@ -428,12 +426,6 @@ export function WorkspacePanel({ workspace }: { workspace: WorkspaceRecord }) {
     <main className={`workspace-shell ${consoleFullscreen ? 'console-fullscreen' : ''}`}>
       <header className="workspace-topbar">
         <div className="workspace-title">
-          <div className="workspace-inline">
-            <button type="button" className="nav-toggle inline" onClick={toggleSidebar}>
-              {sidebarCollapsed ? 'Workspaces' : 'Collapse'}
-            </button>
-            <p className="eyebrow">Selected Workspace</p>
-          </div>
           <h2>{workspace.name}</h2>
           <p className="workspace-checkout-path" title={activeCheckoutPath}>
             {activeCheckoutPath}
@@ -544,7 +536,7 @@ export function WorkspacePanel({ workspace }: { workspace: WorkspaceRecord }) {
                 <div className="workspace-run-configure">
                   <button type="button" onClick={openRunConfiguration}>
                     <SlidersHorizontal {...iconProps} />
-                    <span>Edit configurations…</span>
+                    <span>Edit run configurations…</span>
                   </button>
                 </div>
               </div>
@@ -577,7 +569,7 @@ export function WorkspacePanel({ workspace }: { workspace: WorkspaceRecord }) {
           </button>
           <button
             type="button"
-            className="solid icon-button workspace-actions-icon"
+            className="icon-button workspace-actions-icon"
             aria-label="Refresh workspace"
             title="Refresh workspace"
             onClick={() => rescanWorkspace(workspace.id)}
@@ -614,7 +606,7 @@ export function WorkspacePanel({ workspace }: { workspace: WorkspaceRecord }) {
                       </button>
                     </div>
                   ))
-                : <span className="workspace-ports-empty">Pin ports to keep them here.</span>}
+                : <span className="workspace-ports-empty">None pinned</span>}
             </div>
             <button
               type="button"
@@ -762,16 +754,13 @@ export function WorkspacePanel({ workspace }: { workspace: WorkspaceRecord }) {
             aria-labelledby="run-configuration-title"
           >
             <div className="run-configuration-head">
-              <div>
-                <p className="eyebrow">Workspace action</p>
-                <h2 id="run-configuration-title">Configure Run</h2>
-              </div>
+              <h2 id="run-configuration-title">Run configurations</h2>
               <button type="button" aria-label="Close run configuration" onClick={() => setRunConfigurationOpen(false)}>
                 <X {...iconProps} />
               </button>
             </div>
             <p className="run-configuration-description">
-              Add the shell commands you want available for this workspace. The description is shown in the Run menu.
+              Add the commands you want in this workspace's Run menu. The default runs when you click Run.
             </p>
             <div className="run-configuration-list">
               {draftRunActions.length === 0 && (
@@ -818,7 +807,7 @@ export function WorkspacePanel({ workspace }: { workspace: WorkspaceRecord }) {
                   </div>
                 )
               })}
-              <button type="button" className="run-configuration-add" onClick={addDraftRunAction}>+ Add action</button>
+              <button type="button" className="run-configuration-add" onClick={addDraftRunAction}>Add action</button>
             </div>
             <div className="run-configuration-footer">
               <span>{draftRunActions.filter((action) => action.command.trim() && action.description.trim()).length} configured</span>

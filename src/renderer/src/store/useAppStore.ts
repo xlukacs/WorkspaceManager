@@ -119,6 +119,8 @@ interface AppState {
   activeTerminalId: string | null
   importCandidates: WorkspaceCandidate[]
   importDrawerOpen: boolean
+  /** Why the last "Add workspaces" attempt failed; shown in the import drawer only. */
+  importError: string | null
   bootstrapped: boolean
   lastActionError: string | null
   /** Cleanup runs per workspace; they outlive the worktrees dialog. */
@@ -328,6 +330,7 @@ export const useAppStore = create<AppState>((set, get) => {
   activeTerminalId: null,
   importCandidates: [],
   importDrawerOpen: false,
+  importError: null,
   bootstrapped: false,
   lastActionError: null,
   worktreeCleanupJobs: {},
@@ -519,19 +522,38 @@ export const useAppStore = create<AppState>((set, get) => {
     })
   },
   async importWorkspaces(mode) {
-    const importCandidates = await window.workspaceApi.workspaces.importCandidates({ mode })
-    if (importCandidates.length === 0) return
-    set({ importCandidates, importDrawerOpen: true })
+    // Callers fire and forget; a rejection here would reach the renderer error boundary.
+    try {
+      const importCandidates = await window.workspaceApi.workspaces.importCandidates({ mode })
+      // A retry that works (even a cancelled picker) makes an earlier "Could not add folders" banner stale.
+      set((state) => ({
+        lastActionError: state.lastActionError?.startsWith('Could not add folders') ? null : state.lastActionError
+      }))
+      if (importCandidates.length === 0) return
+      set({ importCandidates, importDrawerOpen: true, importError: null })
+    } catch (error) {
+      set({ lastActionError: `Could not add folders: ${error instanceof Error ? error.message : String(error)}` })
+    }
   },
   async applyImportSelection(selectedRootPaths, groupId) {
     const candidates = get().importCandidates.filter((candidate) => selectedRootPaths.includes(candidate.rootPath))
     if (candidates.length === 0) return
-    const workspaces = await window.workspaceApi.workspaces.add({ candidates, groupId })
+    set({ importError: null })
+    let workspaces: WorkspaceRecord[]
+    try {
+      workspaces = await window.workspaceApi.workspaces.add({ candidates, groupId })
+    } catch (error) {
+      // Keep the drawer open so the selection can be retried; the drawer shows this message.
+      set({ importError: `Could not add workspaces: ${error instanceof Error ? error.message : String(error)}` })
+      return
+    }
     const selectedWorkspace = workspaces[0] ?? null
     if (selectedWorkspace) {
+      // The workspaces are saved; if their command lists fail to load, still close the drawer, select them, and say why.
+      let listError: unknown = null
       const [commands, docker] = await Promise.all([
-        window.workspaceApi.commands.list(selectedWorkspace.id),
-        window.workspaceApi.docker.list(selectedWorkspace.id)
+        window.workspaceApi.commands.list(selectedWorkspace.id).catch((error: unknown) => { listError = error; return null }),
+        window.workspaceApi.docker.list(selectedWorkspace.id).catch((error: unknown) => { listError = error; return null })
       ])
       set((state) => ({
         terminals: state.terminals,
@@ -540,14 +562,11 @@ export const useAppStore = create<AppState>((set, get) => {
         importDrawerOpen: false,
         selectedWorkspaceId: selectedWorkspace.id,
         activeTerminalId: terminalsForWorkspace(state.terminals, selectedWorkspace.id)[0]?.id ?? null,
-        commandLists: {
-          ...state.commandLists,
-          [selectedWorkspace.id]: commands
-        },
-        dockerLists: {
-          ...state.dockerLists,
-          [selectedWorkspace.id]: docker
-        }
+        lastActionError: listError
+          ? `Added ${selectedWorkspace.name}, but its scripts could not be loaded: ${listError instanceof Error ? listError.message : String(listError)}. Refresh the workspace to retry.`
+          : state.lastActionError,
+        commandLists: commands ? { ...state.commandLists, [selectedWorkspace.id]: commands } : state.commandLists,
+        dockerLists: docker ? { ...state.dockerLists, [selectedWorkspace.id]: docker } : state.dockerLists
       }))
       return
     }
@@ -558,59 +577,78 @@ export const useAppStore = create<AppState>((set, get) => {
     }))
   },
   async importWorkspacePaths(rootPaths, groupId) {
-    if (rootPaths.length === 0) return
-    const candidates = await window.workspaceApi.workspaces.importCandidates({ mode: 'paths', paths: rootPaths })
-    if (candidates.length === 0) return
-    const workspaces = await window.workspaceApi.workspaces.add({ candidates, groupId })
-    const selectedWorkspace = workspaces[0] ?? null
-    set((state) => {
-      const nextState: Partial<AppState> = {
-        workspaces: uniqueWorkspaces(state.workspaces, workspaces)
-      }
-      if (selectedWorkspace) {
-        nextState.selectedWorkspaceId = selectedWorkspace.id
-        nextState.activeTerminalId = terminalsForWorkspace(state.terminals, selectedWorkspace.id)[0]?.id ?? null
-      }
-      return nextState
-    })
-    if (selectedWorkspace) {
-      const [commands, docker] = await Promise.all([
-        window.workspaceApi.commands.list(selectedWorkspace.id),
-        window.workspaceApi.docker.list(selectedWorkspace.id)
-      ])
-      set((state) => ({
-        commandLists: {
-          ...state.commandLists,
-          [selectedWorkspace.id]: commands
-        },
-        dockerLists: {
-          ...state.dockerLists,
-          [selectedWorkspace.id]: docker
+    // Fired from buttons without a catch; report failures instead of reaching the renderer error boundary.
+    try {
+      if (rootPaths.length === 0) return
+      const candidates = await window.workspaceApi.workspaces.importCandidates({ mode: 'paths', paths: rootPaths })
+      if (candidates.length === 0) return
+      const workspaces = await window.workspaceApi.workspaces.add({ candidates, groupId })
+      const selectedWorkspace = workspaces[0] ?? null
+      set((state) => {
+        const nextState: Partial<AppState> = {
+          workspaces: uniqueWorkspaces(state.workspaces, workspaces)
         }
-      }))
+        if (selectedWorkspace) {
+          nextState.selectedWorkspaceId = selectedWorkspace.id
+          nextState.activeTerminalId = terminalsForWorkspace(state.terminals, selectedWorkspace.id)[0]?.id ?? null
+        }
+        return nextState
+      })
+      if (selectedWorkspace) {
+        try {
+          const [commands, docker] = await Promise.all([
+            window.workspaceApi.commands.list(selectedWorkspace.id),
+            window.workspaceApi.docker.list(selectedWorkspace.id)
+          ])
+          set((state) => ({
+            commandLists: {
+              ...state.commandLists,
+              [selectedWorkspace.id]: commands
+            },
+            dockerLists: {
+              ...state.dockerLists,
+              [selectedWorkspace.id]: docker
+            }
+          }))
+        } catch (error) {
+          set({ lastActionError: `Added ${selectedWorkspace.name}, but its scripts could not be loaded: ${error instanceof Error ? error.message : String(error)}. Refresh the workspace to retry.` })
+        }
+      }
+    } catch (error) {
+      set({ lastActionError: `Could not add worktree workspaces: ${error instanceof Error ? error.message : String(error)}` })
     }
   },
   dismissImportDrawer() {
-    set({ importCandidates: [], importDrawerOpen: false })
+    set({ importCandidates: [], importDrawerOpen: false, importError: null })
   },
   async rescanWorkspace(workspaceId) {
-    const workspace = await window.workspaceApi.workspaces.rescan(workspaceId)
-    if (!workspace) return
-    const [commands, docker] = await Promise.all([
-      window.workspaceApi.commands.list(workspaceId),
-      window.workspaceApi.docker.list(workspaceId)
-    ])
-    set((state) => ({
-      workspaces: replaceWorkspace(state.workspaces, workspace),
-      commandLists: {
-        ...state.commandLists,
-        [workspaceId]: commands
-      },
-      dockerLists: {
-        ...state.dockerLists,
-        [workspaceId]: docker
-      }
-    }))
+    // Fired from buttons and menus without a catch; report failures instead of reaching the renderer error boundary.
+    try {
+      const workspace = await window.workspaceApi.workspaces.rescan(workspaceId)
+      if (!workspace) return
+      const [commands, docker] = await Promise.all([
+        window.workspaceApi.commands.list(workspaceId),
+        window.workspaceApi.docker.list(workspaceId)
+      ])
+      set((state) => ({
+        workspaces: replaceWorkspace(state.workspaces, workspace),
+        // A refresh that loads scripts resolves the errors that asked the user to refresh.
+        lastActionError: state.lastActionError?.startsWith('Could not refresh the workspace')
+          || state.lastActionError?.includes('scripts could not be loaded')
+          ? null
+          : state.lastActionError,
+        commandLists: {
+          ...state.commandLists,
+          [workspaceId]: commands
+        },
+        dockerLists: {
+          ...state.dockerLists,
+          [workspaceId]: docker
+        }
+      }))
+    } catch (error) {
+      set({ lastActionError: `Could not refresh the workspace: ${error instanceof Error ? error.message : String(error)}` })
+    }
   },
   async convertRepoToWorktrees(workspaceId) {
     try {
@@ -865,7 +903,13 @@ export const useAppStore = create<AppState>((set, get) => {
     }))
   },
   async stopAllTerminals() {
-    const stopped = await window.workspaceApi.terminals.stopAll()
+    let stopped: TerminalSession[]
+    try {
+      stopped = await window.workspaceApi.terminals.stopAll()
+    } catch (error) {
+      set({ lastActionError: `Could not stop consoles: ${error instanceof Error ? error.message : String(error)}` })
+      return
+    }
     if (stopped.length === 0) return
     set((state) => ({
       terminals: stopped.reduce((terminals, session) => replaceTerminal(terminals, session), state.terminals),

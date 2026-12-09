@@ -150,8 +150,9 @@ export function Sidebar() {
       ) : (
         <Fragment>
           <div className="sidebar-header compact">
-            <p className="sidebar-wordmark" title="Workspace Manager">
-              <AppLogo withTitle className="sidebar-wordmark-logo" />
+            <p className="sidebar-wordmark">
+              <AppLogo decorative className="sidebar-wordmark-logo" />
+              <span>Workspace Manager</span>
             </p>
             <button
               type="button"
