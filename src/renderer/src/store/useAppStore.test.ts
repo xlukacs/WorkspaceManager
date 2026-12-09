@@ -16,6 +16,46 @@ afterEach(() => {
 })
 
 describe('workspace store vocabulary', () => {
+  it('reports folder and workspace import failures instead of rejecting', async () => {
+    Object.defineProperty(window, 'workspaceApi', { configurable: true, value: {
+      workspaces: {
+        importCandidates: vi.fn(async () => { throw new Error('EACCES') }),
+        add: vi.fn(async () => { throw new Error('disk full') })
+      }
+    } })
+    await expect(useAppStore.getState().importWorkspaces('folders')).resolves.toBeUndefined()
+    expect(useAppStore.getState().lastActionError).toBe('Could not add folders: EACCES')
+
+    const candidate = { rootPath: '/repo', name: 'repo' } as never
+    useAppStore.setState({ importCandidates: [candidate], importDrawerOpen: true })
+    await expect(useAppStore.getState().applyImportSelection(['/repo'], null)).resolves.toBeUndefined()
+    expect(useAppStore.getState()).toMatchObject({ importError: 'Could not add workspaces: disk full', importDrawerOpen: true })
+    useAppStore.getState().dismissImportDrawer()
+    expect(useAppStore.getState()).toMatchObject({ importError: null, importDrawerOpen: false, lastActionError: 'Could not add folders: EACCES' })
+  })
+
+  it('reports a failed refresh and clears it once a refresh succeeds', async () => {
+    const rescan = vi.fn(async (): Promise<typeof workspace> => { throw new Error('folder missing') })
+    const list = vi.fn(async () => ({ favorites: [], groups: [] }))
+    Object.defineProperty(window, 'workspaceApi', { configurable: true, value: {
+      workspaces: { rescan }, commands: { list }, docker: { list }
+    } })
+    useAppStore.setState({ workspaces: [workspace] })
+    await expect(useAppStore.getState().rescanWorkspace(workspace.id)).resolves.toBeUndefined()
+    expect(useAppStore.getState().lastActionError).toBe('Could not refresh the workspace: folder missing')
+    rescan.mockImplementation(async () => workspace)
+    await useAppStore.getState().rescanWorkspace(workspace.id)
+    expect(useAppStore.getState().lastActionError).toBeNull()
+  })
+
+  it('reports a failed stop-all instead of rejecting', async () => {
+    Object.defineProperty(window, 'workspaceApi', { configurable: true, value: {
+      terminals: { stopAll: vi.fn(async () => { throw new Error('pty gone') }) }
+    } })
+    await expect(useAppStore.getState().stopAllTerminals()).resolves.toBeUndefined()
+    expect(useAppStore.getState().lastActionError).toBe('Could not stop consoles: pty gone')
+  })
+
   it('removes killed group consoles from the deck and selects a remaining visible console', async () => {
     const base = { ...fixture.terminals[0]!, workspaceId: workspace.id }
     const removed = { ...base, id: 'killed', pinned: true }

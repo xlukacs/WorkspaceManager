@@ -142,7 +142,7 @@ export function WorktreesDialog({ workspaceId, open, onClose }: WorktreesDialogP
             </p>
           )}
           {!isWorktreeLayout ? (
-            <section className="worktree-setup worktree-setup-dialog">
+            <section className="worktree-setup">
               <h3>Set up worktrees</h3>
               <p>
                 Create a <strong>.worktrees</strong> folder in this repo for parallel branch checkouts.
@@ -171,7 +171,7 @@ export function WorktreesDialog({ workspaceId, open, onClose }: WorktreesDialogP
               <section className="worktrees-dialog-section">
                 <h3>Create worktree</h3>
                 <form
-                  className="worktree-form worktree-form-dialog"
+                  className="worktree-form"
                   onSubmit={(event) => {
                     event.preventDefault()
                     if (!branchName.trim()) return
@@ -243,7 +243,7 @@ export function WorktreesDialog({ workspaceId, open, onClose }: WorktreesDialogP
               </div>
             </div>
             {worktrees.length > 0 ? (
-              <div className="worktree-list worktree-list-dialog">
+              <div className="worktree-list">
                 {worktrees.map((worktree) => {
                   const isCurrentRoot = normalizeComparePath(worktree.path) === normalizeComparePath(workspace.rootPath)
                   const isImported = linkedWorkspacePaths.has(normalizeComparePath(worktree.path))
@@ -253,7 +253,7 @@ export function WorktreesDialog({ workspaceId, open, onClose }: WorktreesDialogP
                   return (
                     <article
                       key={worktree.path}
-                      className={`worktree-row worktree-row-dialog${isCurrentRoot ? ' current' : ''}${worktree.isLocked ? ' locked' : ''}`}
+                      className={`worktree-row${isCurrentRoot ? ' current' : ''}${worktree.isLocked ? ' locked' : ''}`}
                     >
                       <div className="worktree-row-main">
                         <div>

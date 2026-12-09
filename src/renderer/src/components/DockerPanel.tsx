@@ -97,8 +97,8 @@ export function DockerPanel({ workspace }: { workspace: WorkspaceRecord }) {
     const summary = prerequisiteSummary(command)
 
     return (
-      <article key={command.id} className={`command-card docker-card ${editingCommandId === command.id ? 'editing' : ''}`}>
-        <div className="command-row docker-row">
+      <article key={command.id} className={`command-card ${editingCommandId === command.id ? 'editing' : ''}`}>
+        <div className="command-row">
           <div className="command-copy">
             <strong title={command.title}>{command.title}</strong>
             <span title={command.description}>{command.description}</span>
@@ -142,8 +142,8 @@ export function DockerPanel({ workspace }: { workspace: WorkspaceRecord }) {
   }
 
   return (
-    <div className="command-panel-body command-panel-shell">
-      <div className={`command-panel-content ${editingCommand ? 'dialog-open' : ''}`}>
+    <div className="command-panel-shell">
+      <div className="command-panel-content">
         {dockerList.groups.map((group) => (
           <div key={group.key} className="command-group">
             <p className="command-group-title">{group.title}</p>
@@ -166,7 +166,7 @@ export function DockerPanel({ workspace }: { workspace: WorkspaceRecord }) {
           <section className="command-chain-dialog" onClick={(event) => event.stopPropagation()}>
             <div className="command-chain-dialog-head">
               <div>
-                <p className="group-label">Docker Steps</p>
+                <p className="group-label">Prerequisites</p>
                 <h3>{editingCommand.title}</h3>
                 <span>{editingCommand.shellLine}</span>
               </div>

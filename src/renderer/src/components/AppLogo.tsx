@@ -1,17 +1,17 @@
 import React from 'react'
 import appLogo from '../../../assets/logo.png'
-import appLogoWithTitle from '../../../assets/logo_with_title.png'
 
 interface AppLogoProps {
-  withTitle?: boolean
   className?: string
+  /** Set when visible text next to the logo already names the app, so screen readers say it once. */
+  decorative?: boolean
 }
 
-export function AppLogo({ withTitle = false, className }: AppLogoProps) {
+export function AppLogo({ className, decorative = false }: AppLogoProps) {
   return (
     <img
-      src={withTitle ? appLogoWithTitle : appLogo}
-      alt="Workspace Manager"
+      src={appLogo}
+      alt={decorative ? '' : 'Workspace Manager'}
       className={className}
       draggable={false}
     />

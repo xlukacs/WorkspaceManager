@@ -20,12 +20,12 @@ const PTY_RESIZE_DEBOUNCE_MS = 80
 
 const searchOptions = {
   decorations: {
-    matchBackground: '#5b4a20',
-    matchBorder: '#ffc857',
-    matchOverviewRuler: '#ffc857',
-    activeMatchBackground: '#ffc857',
-    activeMatchBorder: '#fff2c2',
-    activeMatchColorOverviewRuler: '#fff2c2'
+    matchBackground: '#4a3a17',
+    matchBorder: '#e3a63b',
+    matchOverviewRuler: '#e3a63b',
+    activeMatchBackground: '#e3a63b',
+    activeMatchBorder: '#f5d9a0',
+    activeMatchColorOverviewRuler: '#f5d9a0'
   }
 }
 
@@ -163,25 +163,28 @@ export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; s
       fontSize: 12.5,
       lineHeight: 1.35,
       theme: {
-        background: '#070c13',
-        foreground: '#edf0f5',
-        cursor: '#ffc857',
-        black: '#09101a',
-        red: '#ff6978',
-        green: '#68d391',
-        yellow: '#ffc857',
-        blue: '#76c5ff',
-        magenta: '#c084fc',
-        cyan: '#7dd3fc',
-        white: '#f8fafc',
-        brightBlack: '#314158',
-        brightRed: '#ff8f9a',
-        brightGreen: '#9ae6b4',
-        brightYellow: '#ffd879',
-        brightBlue: '#a5d8ff',
-        brightMagenta: '#d8b4fe',
-        brightCyan: '#a5f3fc',
-        brightWhite: '#ffffff'
+        // Matches --well in styles.css so the terminal sits flush in its frame.
+        background: '#121416',
+        foreground: '#dfe2e6',
+        cursor: '#dfe2e6',
+        cursorAccent: '#121416',
+        selectionBackground: 'rgba(122, 167, 224, 0.32)',
+        black: '#1b1e22',
+        red: '#e5646e',
+        green: '#4fbf86',
+        yellow: '#e3a63b',
+        blue: '#7aa7e0',
+        magenta: '#b294d9',
+        cyan: '#5fb8c4',
+        white: '#dfe2e6',
+        brightBlack: '#5b636d',
+        brightRed: '#f08a92',
+        brightGreen: '#7ad3a5',
+        brightYellow: '#efc06e',
+        brightBlue: '#a2c3ec',
+        brightMagenta: '#cbb3e8',
+        brightCyan: '#8ccfd8',
+        brightWhite: '#f5f6f7'
       }
     })
     const fitAddon = new FitAddon()

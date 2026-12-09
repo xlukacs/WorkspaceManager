@@ -139,7 +139,7 @@ export function CommandPanel({ workspace }: { workspace: WorkspaceRecord }) {
     const kind = commandKindLabel(command)
 
     return (
-      <article key={command.id} className={`command-card ${featured ? 'featured' : ''} ${editingCommandId === command.id ? 'editing' : ''}`}>
+      <article key={command.id} className={`command-card${editingCommandId === command.id ? ' editing' : ''}`}>
         <div className="command-row">
           <div className="command-copy">
             <strong title={command.title}>
@@ -198,8 +198,8 @@ export function CommandPanel({ workspace }: { workspace: WorkspaceRecord }) {
   }
 
   return (
-    <div className="command-panel-body command-panel-shell">
-      <div className={`command-panel-content ${editingCommand ? 'dialog-open' : ''}`}>
+    <div className="command-panel-shell">
+      <div className="command-panel-content">
         <label className="command-search">
           <span>Search commands</span>
           <input
@@ -248,7 +248,7 @@ export function CommandPanel({ workspace }: { workspace: WorkspaceRecord }) {
           >
             <div className="command-chain-dialog-head">
               <div>
-                <p className="group-label">Command Steps</p>
+                <p className="group-label">Prerequisites</p>
                 <h3>{editingCommand.title}</h3>
                 <span>{commandPreview(editingCommand, commandList.favorites.some((item) => item.id === editingCommand.id))}</span>
               </div>
