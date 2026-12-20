@@ -8,7 +8,12 @@ type WorkspaceScanStore = Pick<AppStore, 'getWorkspaceRecords' | 'getWorkspaceRe
 
 export async function scanWorkspace(rootPath: string, groupId: string | null, previous: WorkspaceRecord | null = null): Promise<WorkspaceRecord> {
   const legacy = await buildWorkspaceRecord(rootPath, groupId ? [groupId] : [], previous ? legacyWorkspaceView(previous, process.platform === 'win32') : null)
-  const projects = await discoverProjects(rootPath, { gitWorktrees: legacy.gitWorktrees, gitWorktreesRoot: previous?.gitWorktreesRoot })
+  const projects = await discoverProjects(rootPath, {
+    gitWorktrees: legacy.gitWorktrees,
+    gitWorktreesRoot: previous?.gitWorktreesRoot,
+    // buildWorkspaceRecord just globbed for these; reuse them instead of scanning again.
+    declaredPackages: legacy.workspacePackages.map((project) => project.absPath)
+  })
   return {
     ...workspaceFromLegacy(legacy, groupId), projects,
     openTarget: previous?.openTarget ?? null,

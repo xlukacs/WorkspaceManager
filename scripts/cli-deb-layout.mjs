@@ -1,5 +1,5 @@
 import { chmodSync, copyFileSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 // Debian expects 0755 directories and executables and 0644 for everything else,
 // regardless of the umask the package was built under.
@@ -139,7 +139,9 @@ export function writeDebianTree({ root, version, cliJsPath, packageJsonPath }) {
   mkdirSync(tree.systemd, { recursive: true })
   mkdirSync(tree.docs, { recursive: true })
 
-  copyFileSync(cliJsPath, join(tree.lib, 'index.js'))
+  // The CLI is code-split, so index.js needs its sibling chunks next to it.
+  const cliFiles = readdirSync(dirname(cliJsPath)).filter((name) => name.endsWith('.js'))
+  for (const file of cliFiles) copyFileSync(join(dirname(cliJsPath), file), join(tree.lib, file))
   chmodSync(join(tree.lib, 'index.js'), 0o755)
   writeFileSync(join(tree.lib, 'package.json'), JSON.stringify({
     name: CLI_DEB_PACKAGE,
@@ -160,7 +162,7 @@ export function writeDebianTree({ root, version, cliJsPath, packageJsonPath }) {
   writeExecutable(join(tree.debian, 'postrm'), postrmScript())
 
   const installedSizeKb = Math.max(1, Math.ceil(
-    (statSync(join(tree.lib, 'index.js')).size
+    (cliFiles.reduce((total, file) => total + statSync(join(tree.lib, file)).size, 0)
       + statSync(join(tree.bin, 'workspace-manager')).size
       + statSync(join(tree.bin, 'wsm')).size) / 1024
   ))

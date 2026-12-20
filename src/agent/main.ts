@@ -6,7 +6,9 @@ function exitAfterFlush(code: number) {
   let pending = 2
   const done = () => {
     pending -= 1
-    if (pending === 0) process.exit(code)
+    // Exit after the pending top-level await can settle; exiting straight from
+    // the write callback trips Node's "unsettled top-level await" warning.
+    if (pending === 0) setImmediate(() => process.exit(code))
   }
   process.stdout.write('', done)
   process.stderr.write('', done)

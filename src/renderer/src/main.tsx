@@ -1,8 +1,8 @@
-import '@fontsource/ibm-plex-sans/400.css'
-import '@fontsource/ibm-plex-sans/500.css'
-import '@fontsource/ibm-plex-sans/600.css'
-import '@fontsource/ibm-plex-mono/400.css'
-import '@fontsource/ibm-plex-mono/500.css'
+import '@fontsource/ibm-plex-sans/latin-400.css'
+import '@fontsource/ibm-plex-sans/latin-500.css'
+import '@fontsource/ibm-plex-sans/latin-600.css'
+import '@fontsource/ibm-plex-mono/latin-400.css'
+import '@fontsource/ibm-plex-mono/latin-500.css'
 import '@xterm/xterm/css/xterm.css'
 import ReactDOM from 'react-dom/client'
 import { App } from '@renderer/App'
@@ -18,6 +18,11 @@ if (!favicon.parentNode) {
   document.head.appendChild(favicon)
 }
 
-void prepareWorkspaceApi().then(() => {
-  ReactDOM.createRoot(document.getElementById('root')!).render(<App />)
-})
+const root = ReactDOM.createRoot(document.getElementById('root')!)
+// The web preview installs its demo API before rendering. In Electron the
+// condition is compiled away, so the demo module never enters the bundle.
+if (import.meta.env.VITE_WORKSPACE_MANAGER_WEB_PREVIEW === 'true') {
+  void prepareWorkspaceApi(true).then(() => root.render(<App />))
+} else {
+  root.render(<App />)
+}
