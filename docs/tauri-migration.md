@@ -67,6 +67,7 @@ Workspace switches on a real profile (14 workspaces, 48 consoles, 3 MB store):
 | Consoles stay mounted (display toggle) | 119 ms | |
 | WebGL terminal renderer | | ~233 ms |
 | `content-visibility` for command groups | | ~165 ms |
+| Lazy console prewarm, deferred chip measuring | 119 ms | ~164 ms |
 
 An ignored Rust benchmark records the backend numbers:
 `WSM_BENCH_STORE=<store copy> cargo test -- --ignored --nocapture bench_switch_channels`.

@@ -265,6 +265,16 @@ function terminalsForWorkspace(terminals: TerminalSession[], workspaceId: string
   return terminals.filter((session) => session.workspaceId === workspaceId)
 }
 
+/** The console last shown per workspace (in memory: it is a navigation habit, not data). */
+const lastConsoleByWorkspace = new Map<string, string>()
+
+function preferredTerminalId(terminals: TerminalSession[], workspaceId: string | null) {
+  const sessions = terminalsForWorkspace(terminals, workspaceId)
+  const remembered = workspaceId ? lastConsoleByWorkspace.get(workspaceId) : undefined
+  if (remembered && sessions.some((session) => session.id === remembered)) return remembered
+  return sessions[0]?.id ?? null
+}
+
 export { UNGROUPED_KEY }
 
 export function visibleTerminals(state: Pick<AppState, 'terminals' | 'workspaces' | 'selectedWorkspaceId' | 'selectedWorktreeByWorkspace' | 'consoleTabFilter'>) {
@@ -455,7 +465,7 @@ export const useAppStore = create<AppState>((set, get) => {
         workspaceId && defaultWorktreePath && !state.selectedWorktreeByWorkspace[workspaceId]
           ? { ...state.selectedWorktreeByWorkspace, [workspaceId]: defaultWorktreePath }
           : state.selectedWorktreeByWorkspace,
-      activeTerminalId: terminalsForWorkspace(state.terminals, workspaceId)[0]?.id ?? null,
+      activeTerminalId: preferredTerminalId(state.terminals, workspaceId),
       consoleFullscreen: false
     }))
     if (!workspaceId || (get().commandLists[workspaceId] && get().dockerLists[workspaceId])) return
@@ -1205,6 +1215,7 @@ useAppStore.subscribe((state, previous) => {
   if (!visible.some((session) => session.id === state.activeTerminalId) && state.activeTerminalId !== (visible[0]?.id ?? null)) {
     useAppStore.setState({ activeTerminalId: visible[0]?.id ?? null })
   }
+  if (state.selectedWorkspaceId && state.activeTerminalId) lastConsoleByWorkspace.set(state.selectedWorkspaceId, state.activeTerminalId)
   const ui = navigationState(state)
   const before = navigationState(previous)
   if (Object.keys(ui).every((key) => ui[key as keyof UiState] === before[key as keyof UiState])) return

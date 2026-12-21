@@ -86,6 +86,11 @@ interface CachedConsole {
   lastBuffer: string
   lastUsed: number
   disposables: Array<{ dispose: () => void }>
+  /** Set when the console is shown; prewarmed consoles start without them. */
+  handlers: {
+    copyText?: (value: string, source: 'Console' | 'Selection') => Promise<void>
+    searchResult?: (event: ISearchResultChangeEvent) => void
+  }
   /** Output is written even while hidden, so returning needs no replay. */
   receiveOutput: (chunk: string) => void
   /** Catch up with the persisted buffer after missed events or a truncation. */
@@ -138,11 +143,7 @@ function syncConsoleBuffer(terminal: Terminal, previous: string, next: string): 
   return buffer
 }
 
-async function buildConsole(
-  sessionId: string,
-  copyText: (value: string, source: 'Console' | 'Selection') => Promise<void>,
-  onSearchResult: (event: ISearchResultChangeEvent) => void
-): Promise<CachedConsole> {
+async function buildConsole(sessionId: string): Promise<CachedConsole> {
   const [{ Terminal }, { FitAddon }, { SearchAddon }] = await Promise.all([
     import('@xterm/xterm'),
     import('@xterm/addon-fit'),
@@ -195,6 +196,7 @@ async function buildConsole(
   terminal.open(element)
 
   const disposables: CachedConsole['disposables'] = []
+  const handlers: CachedConsole['handlers'] = {}
   let renderer: WebglAddon | undefined
   const gpu = await attachGpuRenderer(terminal)
   if (gpu) {
@@ -245,18 +247,23 @@ async function buildConsole(
     if (isWorkspaceNavigationShortcut(event)) return false
     const modifier = event.ctrlKey || event.metaKey
     if (modifier && event.key.toLowerCase() === 'c' && terminal.hasSelection()) {
-      void copyText(terminal.getSelection(), 'Selection')
+      void copySelection(terminal)
       terminal.clearSelection()
       return false
     }
     return true
   })
 
-  disposables.push(search.onDidChangeResults(onSearchResult))
+  disposables.push(search.onDidChangeResults((event) => handlers.searchResult?.(event)))
+  const copySelection = (source: Terminal) => {
+    const value = source.getSelection()
+    const copy = handlers.copyText ?? ((text: string) => window.workspaceApi.system.copyText(text))
+    return copy(value, 'Selection')
+  }
   const onContextMenu = (event: MouseEvent) => {
     if (!terminal.hasSelection()) return
     event.preventDefault()
-    void copyText(terminal.getSelection(), 'Selection')
+    void copySelection(terminal)
     terminal.clearSelection()
   }
   element.addEventListener('contextmenu', onContextMenu)
@@ -273,6 +280,7 @@ async function buildConsole(
     lastBuffer: sanitizeTerminalBuffer(useAppStore.getState().terminals.find((item) => item.id === sessionId)?.buffer ?? ''),
     lastUsed: Date.now(),
     disposables,
+    handlers,
     receiveOutput(chunk: string) {
       if (containsDomRendererLeak(chunk)) return
       entry.lastBuffer = appendTerminalBuffer(entry.lastBuffer, chunk)
@@ -288,11 +296,7 @@ async function buildConsole(
 /** The shared "is input suspended" flag, readable outside the component. */
 const suspendInputRefGlobal: { current: boolean } = { current: false }
 
-function createOrReuseConsole(
-  sessionId: string,
-  copyText: (value: string, source: 'Console' | 'Selection') => Promise<void>,
-  onSearchResult: (event: ISearchResultChangeEvent) => void
-): Promise<CachedConsole> {
+function createOrReuseConsole(sessionId: string): Promise<CachedConsole> {
   const cached = consoleCache.get(sessionId)
   if (cached) {
     cached.lastUsed = Date.now()
@@ -301,7 +305,7 @@ function createOrReuseConsole(
   const pending = consoleCreations.get(sessionId)
   if (pending) return pending
   ensureCachedOutputFeed()
-  const creation = buildConsole(sessionId, copyText, onSearchResult).then((entry) => {
+  const creation = buildConsole(sessionId).then((entry) => {
     consoleCache.set(sessionId, entry)
     while (consoleCache.size > MAX_CACHED_CONSOLES) {
       const oldest = [...consoleCache.entries()].sort((left, right) => left[1].lastUsed - right[1].lastUsed)[0]
@@ -313,6 +317,15 @@ function createOrReuseConsole(
   }).finally(() => consoleCreations.delete(sessionId))
   consoleCreations.set(sessionId, creation)
   return creation
+}
+
+/**
+ * Build a console in the background (idle time) so the first visit to it is
+ * instant. The component adopts it later and sets its handlers.
+ */
+export function prewarmConsole(sessionId: string) {
+  if (consoleCache.has(sessionId) || consoleCreations.has(sessionId)) return
+  void createOrReuseConsole(sessionId).catch(() => undefined)
 }
 
 export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; suspendInput?: boolean }>(function XTerminal(
@@ -407,7 +420,7 @@ export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; s
     let cleanupContainer: (() => void) | undefined
 
     void (async () => {
-      const created = await createOrReuseConsole(sessionId, copyText, setSearchResult)
+      const created = await createOrReuseConsole(sessionId)
       if (disposed) return
       entry = created
       entry.lastUsed = Date.now()
@@ -417,6 +430,8 @@ export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; s
       terminalRef.current = entry.terminal
       fitRef.current = entry.fit
       searchRef.current = entry.search
+      entry.handlers.copyText = copyText
+      entry.handlers.searchResult = setSearchResult
       // Catch up on anything the hidden feed missed.
       entry.syncFromStore(useAppStore.getState().terminals.find((item) => item.id === sessionId)?.buffer ?? '')
       setXtermInputLocked(entry.terminal, suspendInputRef.current)
