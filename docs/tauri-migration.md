@@ -82,6 +82,14 @@ An ignored Rust benchmark records the backend numbers:
   invocation rather than replaying the last run plan.
 - **Workspace scan** - discovery is not concurrency-limited like the
   TypeScript version, so very wide repositories scan more slowly.
+- **Windows shell quoting** - the `cmd.exe` path passes argv through portable-pty,
+  which quotes for MSVC rather than for `cmd /S`. PowerShell is the default and
+  is unaffected; `cmd` and docker commands containing quotes need a Windows
+  machine to verify.
+- **Event subscription race** - Tauri's `listen` is async, so events emitted in
+  the few milliseconds before registration completes can be missed (Electron's
+  `ipcRenderer.on` was synchronous). A failed registration is logged now, but
+  missed events are only recovered by the next store read.
 - **Webviews** - WebGL/xterm fidelity was only exercised on WebKitGTK.
 - **Signing, notarization and auto-update** are not implemented.
 
