@@ -131,8 +131,8 @@ kbd {
   background: var(--rule-strong) padding-box;
 }
 
-::-webkit-scrollbar-thumb:hover {
-  /* Keep the same size and color on hover. */
+.command-panel-content::-webkit-scrollbar-thumb:hover {
+  /* Keep the same size and color on hover in the Scripts panel. */
   background: var(--rule-strong) padding-box;
 }
 

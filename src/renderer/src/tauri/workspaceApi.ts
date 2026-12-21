@@ -25,7 +25,10 @@ function subscribe<T>(event: string, callback: (payload: T) => void) {
   void tauri().event.listen(event, (received) => callback(received.payload as T)).then((stop) => {
     if (disposed) stop()
     else unlisten = stop
-  }).catch(() => undefined)
+  }).catch((error) => {
+    // A failed registration would leave the UI without updates.
+    console.error(`Could not subscribe to ${event}:`, error)
+  })
   return () => {
     disposed = true
     unlisten?.()
@@ -40,8 +43,9 @@ async function copyText(value: string) {
     textarea.value = value
     document.body.append(textarea)
     textarea.select()
-    document.execCommand('copy')
+    const copied = document.execCommand('copy')
     textarea.remove()
+    if (!copied) throw new Error('Could not copy to the clipboard.')
   }
 }
 

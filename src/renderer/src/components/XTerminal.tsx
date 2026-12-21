@@ -9,6 +9,7 @@ import { containsDomRendererLeak, appendTerminalBuffer, diffTerminalBuffer, sani
 import { createDebounced } from '@shared/debounce'
 import { useAppStore } from '@renderer/store/useAppStore'
 import { fitXtermSafely } from '@renderer/components/xtermFit'
+import { syncConsoleBuffer, writeTerminal } from '@renderer/components/xtermSync'
 
 export interface XTerminalHandle {
   copy: () => void
@@ -31,14 +32,10 @@ const searchOptions = {
 
 async function attachGpuRenderer(terminal: Terminal): Promise<WebglAddon | undefined> {
   // The GPU renderer paints large consoles far faster (WebPanel: ~625 -> ~233 ms
-  // per switch). It falls back to the DOM renderer if WebGL is unavailable or
-  // the context is lost.
+  // per switch). It falls back to the DOM renderer if WebGL is unavailable.
   try {
     const { WebglAddon } = await import('@xterm/addon-webgl')
     const webglAddon = new WebglAddon()
-    webglAddon.onContextLoss(() => {
-      webglAddon.dispose()
-    })
     terminal.loadAddon(webglAddon)
     return webglAddon
   } catch {
@@ -46,18 +43,22 @@ async function attachGpuRenderer(terminal: Terminal): Promise<WebglAddon | undef
   }
 }
 
-function writeTerminal(terminal: Terminal, data: string, follow: boolean) {
-  if (!data) {
-    if (follow) terminal.scrollToBottom()
-    return
-  }
-
-  const buffer = terminal.buffer.active
-  const atBottom = follow || buffer.viewportY >= buffer.baseY
-  terminal.write(data, () => {
-    if (atBottom) terminal.scrollToBottom()
+/**
+ * Attach the GPU renderer once, and again after a lost context (browsers cap
+ * live contexts, so a hidden console can lose its own).
+ */
+async function ensureGpuRenderer(entry: CachedConsole) {
+  if (entry.renderer) return
+  const addon = await attachGpuRenderer(entry.terminal)
+  if (!addon) return
+  entry.renderer = addon
+  addon.onContextLoss(() => {
+    addon.dispose()
+    if (entry.renderer === addon) entry.renderer = undefined
   })
 }
+
+
 
 function setXtermInputLocked(terminal: Terminal | null | undefined, locked: boolean) {
   if (!terminal) return
@@ -85,6 +86,8 @@ interface CachedConsole {
   sendSize: () => void
   lastBuffer: string
   lastUsed: number
+  /** Attached to the window: never evicted. */
+  mounted: boolean
   disposables: Array<{ dispose: () => void }>
   /** Set when the console is shown; prewarmed consoles start without them. */
   handlers: {
@@ -118,29 +121,6 @@ function disposeConsole(entry: CachedConsole) {
   entry.renderer?.dispose()
   entry.terminal.dispose()
   entry.element.remove()
-}
-
-/** Same reconciliation the store-buffer effect uses, shared with reattach. */
-function syncConsoleBuffer(terminal: Terminal, previous: string, next: string): string {
-  const buffer = sanitizeTerminalBuffer(next)
-  if (buffer === previous) return previous
-  if (previous.startsWith(buffer)) return previous
-
-  if (buffer.startsWith(previous)) {
-    writeTerminal(terminal, buffer.slice(previous.length), false)
-    return buffer
-  }
-
-  const sync = diffTerminalBuffer(previous, buffer)
-  if (sync.mode === 'noop') return buffer
-  if (sync.mode === 'append') {
-    writeTerminal(terminal, sync.chunk, false)
-    return buffer
-  }
-
-  terminal.reset()
-  writeTerminal(terminal, sync.chunk, true)
-  return buffer
 }
 
 async function buildConsole(sessionId: string): Promise<CachedConsole> {
@@ -197,11 +177,6 @@ async function buildConsole(sessionId: string): Promise<CachedConsole> {
 
   const disposables: CachedConsole['disposables'] = []
   const handlers: CachedConsole['handlers'] = {}
-  let renderer: WebglAddon | undefined
-  const gpu = await attachGpuRenderer(terminal)
-  if (gpu) {
-    renderer = gpu
-  }
 
   // Tell the PTY its size so full-screen programs and line wrapping match the view.
   let sentSize = ''
@@ -275,10 +250,11 @@ async function buildConsole(sessionId: string): Promise<CachedConsole> {
     terminal,
     fit,
     search,
-    renderer,
+    renderer: undefined,
     sendSize,
     lastBuffer: sanitizeTerminalBuffer(useAppStore.getState().terminals.find((item) => item.id === sessionId)?.buffer ?? ''),
     lastUsed: Date.now(),
+    mounted: false,
     disposables,
     handlers,
     receiveOutput(chunk: string) {
@@ -308,7 +284,9 @@ function createOrReuseConsole(sessionId: string): Promise<CachedConsole> {
   const creation = buildConsole(sessionId).then((entry) => {
     consoleCache.set(sessionId, entry)
     while (consoleCache.size > MAX_CACHED_CONSOLES) {
-      const oldest = [...consoleCache.entries()].sort((left, right) => left[1].lastUsed - right[1].lastUsed)[0]
+      const oldest = [...consoleCache.entries()]
+        .filter(([, candidate]) => !candidate.mounted)
+        .sort((left, right) => left[1].lastUsed - right[1].lastUsed)[0]
       if (!oldest) break
       consoleCache.delete(oldest[0])
       disposeConsole(oldest[1])
@@ -357,8 +335,12 @@ export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; s
 
   const copyText = useCallback(async (value: string, source: 'Console' | 'Selection') => {
     if (!value) return
-    await window.workspaceApi.system.copyText(value)
-    showCopyToast(`${source} copied successfully.`)
+    try {
+      await window.workspaceApi.system.copyText(value)
+      showCopyToast(`${source} copied successfully.`)
+    } catch {
+      showCopyToast(`Could not copy ${source.toLowerCase()}.`)
+    }
   }, [showCopyToast])
 
   const openSearch = useCallback(() => {
@@ -424,6 +406,7 @@ export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; s
       if (disposed) return
       entry = created
       entry.lastUsed = Date.now()
+      entry.mounted = true
       activeEntryRef.current = entry
       if (entry.element.parentElement !== container) container.append(entry.element)
       entry.element.style.display = ''
@@ -435,6 +418,7 @@ export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; s
       // Catch up on anything the hidden feed missed.
       entry.syncFromStore(useAppStore.getState().terminals.find((item) => item.id === sessionId)?.buffer ?? '')
       setXtermInputLocked(entry.terminal, suspendInputRef.current)
+      void ensureGpuRenderer(entry)
 
       let openFrame = requestAnimationFrame(() => {
         openFrame = 0
@@ -479,6 +463,7 @@ export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; s
       cleanupContainer?.()
       if (entry) {
         entry.lastUsed = Date.now()
+        entry.mounted = false
         entry.element.style.display = 'none'
         if (activeEntryRef.current === entry) activeEntryRef.current = null
         if (terminalRef.current === entry.terminal) {
