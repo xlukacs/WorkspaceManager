@@ -1,4 +1,4 @@
-// PTY core for the Tauri spike: the Rust counterpart of src/main/services/terminalManager.ts.
+// PTY core: the Rust counterpart of the old Electron terminalManager.ts.
 // Spawn a shell in a pty, stream output, write input, resize and kill it.
 // Deliberately free of Tauri types so it can be unit-tested headless.
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};

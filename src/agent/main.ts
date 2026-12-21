@@ -15,8 +15,8 @@ function exitAfterFlush(code: number) {
 }
 
 try {
-  // Node and ELECTRON_RUN_AS_NODE both put the executable and script first.
-  // Strip them here so a packaged WorkspaceManager.exe is not a CLI command.
+  // Node puts the executable and script first; strip them so the
+  // workspaces CLI entry is not treated as a command.
   exitAfterFlush(await runCli(process.argv.slice(2)))
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error))

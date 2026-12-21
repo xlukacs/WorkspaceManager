@@ -5,7 +5,6 @@ export default defineConfig({
   resolve: {
     alias: {
       '@agent': resolve(__dirname, 'src/agent'),
-      '@main': resolve(__dirname, 'src/main'),
       '@shared': resolve(__dirname, 'src/shared')
     }
   },
@@ -29,7 +28,7 @@ export default defineConfig({
           return undefined
         }
       },
-      external: (id) => id.startsWith('node:') || id === 'electron' || id === 'electron-store' || id === 'node-pty'
+      external: (id) => id.startsWith('node:')
     }
   }
 })

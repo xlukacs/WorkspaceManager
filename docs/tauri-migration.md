@@ -10,7 +10,7 @@ shared model and the `wsm` CLI stay TypeScript.
   `ipc.rs` (the channel surface the renderer calls), `pty.rs` (consoles),
   `store.rs` (workspace-manager.json), `git.rs`, `commands.rs`, `scan.rs`,
   `shell.rs`, `buffer.rs`, `workspaces.rs`, `cli_server.rs`.
-- `src/renderer/` - unchanged React UI. `src/renderer/src/tauri/workspaceApi.ts`
+- `src/renderer/` - the same React UI and components; `src/renderer/src/tauri/workspaceApi.ts`
   implements the `WorkspaceApi` contract over Tauri `invoke`/`listen` and is
   installed before the app mounts.
 - `src/shared/`, `src/agent/` - shared model and the `wsm` CLI/MCP. The CLI
@@ -70,7 +70,7 @@ Workspace switches on a real profile (14 workspaces, 48 consoles, 3 MB store):
 | Lazy console prewarm, deferred chip measuring | 119 ms | ~164 ms |
 
 An ignored Rust benchmark records the backend numbers:
-`WSM_BENCH_STORE=<store copy> cargo test -- --ignored --nocapture bench_switch_channels`.
+`WSM_BENCH_STORE=<store copy> cargo test --manifest-path src-tauri/Cargo.toml -- --ignored --nocapture bench_switch_channels`.
 
 ## Known parity gaps (follow-ups)
 

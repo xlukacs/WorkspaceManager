@@ -141,10 +141,9 @@ another catalog just because its file is in the same directory. Update the CLI
 and restart the desktop app together when upgrading to this store-bound protocol;
 old endpoint files without a store identity are rejected.
 
-On Windows the `wsm` CLI wrapper is still packaged separately from the desktop
-installer (a follow-up in the Tauri migration). On Linux, install both the
-desktop `.deb` and the existing CLI `.deb` to use `wsm start` with the desktop
-app.
+On Windows the `wsm` CLI wrapper is not part of the NSIS installer yet (a
+follow-up in the Tauri migration). On Linux, install both the desktop `.deb`
+and the existing CLI `.deb` to use `wsm start` with the desktop app.
 
 ### Exclusive environment queues
 

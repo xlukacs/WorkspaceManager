@@ -545,26 +545,6 @@ pub(crate) fn run_command(app: &AppHandle, backend: &Backend, command_id: &str, 
     Ok(session)
 }
 
-/// Channels whose result is worth writing to disk when WSM_SPIKE_WRITE is on.
-fn persists(channel: &str) -> bool {
-    channel.starts_with("groups.")
-        || channel.starts_with("links.")
-        || matches!(
-            channel,
-            "workspaces.rename"
-                | "workspaces.move"
-                | "workspaces.remove"
-                | "workspaces.setOpenTarget"
-                | "workspaces.toggleFavoriteCommand"
-                | "workspaces.setCommandChain"
-                | "workspaces.setRunConfiguration"
-                | "workspaces.setPinnedEndpoints"
-                | "workspaces.add"
-                | "settings.update"
-                | "system.clearMigrationNotes"
-        )
-}
-
 pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value]) -> Result<Value, String> {
     let arg = |index: usize| args.get(index).cloned().unwrap_or(Value::Null);
     let arg_str = |index: usize| arg(index).as_str().map(str::to_string).unwrap_or_default();
@@ -1125,10 +1105,7 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
             Ok(Value::Null)
         }
 
-        other => Err(format!("Not ported in the Tauri spike: {other}")),
+        other => Err(format!("Unknown channel: {other}")),
     };
-    if result.is_ok() && persists(channel) {
-        store.save();
-    }
     result
 }

@@ -1,6 +1,6 @@
-// Rust port of src/main/services/workspaceCommands.ts (commandIndex and
-// listWorkspaceCommands) for the Tauri spike. Input is a v12 WorkspaceRecord
-// from the store; output matches CommandListResponse / DockerCommandListResponse.
+// Rust port of the command index and planner in
+// src/agent/services/workspaceCommands.ts. Input is a v14 WorkspaceRecord from
+// the store; output matches CommandListResponse / DockerCommandListResponse.
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fs;
