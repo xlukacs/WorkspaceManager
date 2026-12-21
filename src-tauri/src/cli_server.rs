@@ -1,0 +1,685 @@
+//! The app side of the `wsm` CLI: a loopback TCP endpoint plus the actions the
+//! CLI can ask the running app to perform. This is the Rust counterpart of
+//! appCliServer.ts / appCliActions.ts / workspaceLeases.ts.
+//!
+//! Protocol: one newline-terminated JSON request per connection
+//! (`{ token, storePath, request }`), one JSON response back. The token and the
+//! store path are checked before any action runs.
+use crate::ipc;
+use crate::store::Store;
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, Manager};
+
+pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
+pub const TIMEOUT_MS: u64 = 60_000;
+pub const MAX_LEASE_MS: u64 = 10 * 60_000;
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_millis() as u64).unwrap_or(0)
+}
+
+/// Canonicalize aliases even before a new store file has been created.
+fn canonical_store_path(value: &Path) -> PathBuf {
+    std::fs::canonicalize(value).unwrap_or_else(|_| {
+        let parent = value.parent().and_then(|parent| std::fs::canonicalize(parent).ok());
+        match (parent, value.file_name()) {
+            (Some(parent), Some(name)) => parent.join(name),
+            _ => value.to_path_buf(),
+        }
+    })
+}
+
+fn same_store_path(left: &Path, right: &Path) -> bool {
+    let left = canonical_store_path(left).to_string_lossy().to_string();
+    let right = canonical_store_path(right).to_string_lossy().to_string();
+    if cfg!(target_os = "windows") {
+        left.eq_ignore_ascii_case(&right)
+    } else {
+        left == right
+    }
+}
+
+fn random_token() -> String {
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    (0..32).map(|_| format!("{:02x}", rng.gen::<u8>())).collect()
+}
+
+fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (a, b) in left.iter().zip(right) {
+        difference |= a ^ b;
+    }
+    difference == 0
+}
+
+fn write_endpoint(path: &Path, port: u16, token: &str, store_path: &Path) -> Result<(), String> {
+    if let Some(directory) = path.parent() {
+        std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let temporary = path.with_extension(format!("json.{token}.tmp"));
+    let endpoint = json!({ "port": port, "token": token, "storePath": store_path.to_string_lossy() });
+    std::fs::write(&temporary, endpoint.to_string()).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&temporary, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        error.to_string()
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Leases: one agent at a time owns an environment scope.
+
+#[derive(Clone)]
+struct Lease {
+    id: String,
+    scope: String,
+    workspace_ids: Vec<String>,
+    label: Option<String>,
+    state: &'static str,
+    lease_ms: u64,
+    requested_at: u64,
+    started_at: Option<u64>,
+    expires_at: Option<u64>,
+}
+
+impl Lease {
+    fn to_json(&self, position: usize) -> Value {
+        json!({
+            "leaseId": self.id,
+            "scope": self.scope,
+            "workspaceIds": self.workspace_ids,
+            "label": self.label,
+            "state": self.state,
+            "position": position,
+            "requestedAt": self.requested_at,
+            "startedAt": self.started_at,
+            "expiresAt": self.expires_at
+        })
+    }
+}
+
+pub struct LeaseManager {
+    leases: Mutex<Vec<Lease>>,
+    counter: AtomicU64,
+}
+
+impl LeaseManager {
+    fn new() -> Self {
+        LeaseManager { leases: Mutex::new(Vec::new()), counter: AtomicU64::new(0) }
+    }
+
+    fn conflicts(left: &Lease, right: &Lease) -> bool {
+        left.scope == right.scope || left.workspace_ids.iter().any(|id| right.workspace_ids.contains(id))
+    }
+
+    fn position(leases: &[Lease], target: &Lease) -> usize {
+        leases
+            .iter()
+            .filter(|lease| lease.state == "queued" && lease.requested_at <= target.requested_at)
+            .count()
+    }
+
+    /// Expire finished leases, stop their environment and start the next queued
+    /// lease for each freed scope.
+    fn refresh(&self, backend: &ipc::Backend) {
+        let now = now_ms();
+        let mut leases = self.leases.lock().unwrap();
+        let expired: Vec<Lease> = leases
+            .iter()
+            .filter(|lease| lease.state == "started" && lease.expires_at.map(|expires| expires <= now).unwrap_or(false))
+            .cloned()
+            .collect();
+        for lease in &expired {
+            if let Some(entry) = leases.iter_mut().find(|entry| entry.id == lease.id) {
+                entry.state = "expired";
+            }
+            for workspace in &lease.workspace_ids {
+                let _ = ipc::pause_workspace(backend, workspace);
+            }
+        }
+        for lease in &expired {
+            if let Some(entry) = leases.iter_mut().find(|entry| entry.id == lease.id) {
+                entry.state = "expired";
+            }
+        }
+        // Start queued leases whose scope is free, oldest first.
+        let queued: Vec<Lease> = leases.iter().filter(|lease| lease.state == "queued").cloned().collect();
+        for candidate in queued {
+            let blocked = leases.iter().any(|lease| lease.state == "started" && Self::conflicts(lease, &candidate));
+            if blocked {
+                continue;
+            }
+            if let Some(entry) = leases.iter_mut().find(|entry| entry.id == candidate.id) {
+                entry.state = "started";
+                entry.started_at = Some(now);
+                entry.expires_at = Some(now + entry.lease_ms);
+            }
+        }
+    }
+
+    fn acquire(&self, backend: &ipc::Backend, scope: String, workspace_ids: Vec<String>, lease_ms: u64, label: Option<String>) -> Value {
+        self.refresh(backend);
+        let mut leases = self.leases.lock().unwrap();
+        let id = format!("lease-{}-{}", now_ms(), self.counter.fetch_add(1, Ordering::Relaxed));
+        let mut lease = Lease {
+            id, scope, workspace_ids, label, state: "queued", lease_ms,
+            requested_at: now_ms(), started_at: None, expires_at: None,
+        };
+        let blocked = leases.iter().any(|entry| entry.state == "started" && LeaseManager::conflicts(entry, &lease));
+        if !blocked {
+            lease.state = "started";
+            lease.started_at = Some(now_ms());
+            lease.expires_at = Some(now_ms() + lease_ms);
+        }
+        let position = LeaseManager::position(&leases, &lease);
+        let result = lease.to_json(position);
+        leases.push(lease);
+        result
+    }
+
+    fn status(&self, backend: &ipc::Backend, id: &str) -> Result<Value, String> {
+        self.refresh(backend);
+        let leases = self.leases.lock().unwrap();
+        let lease = leases.iter().find(|lease| lease.id == id).ok_or("Unknown lease.")?;
+        Ok(lease.to_json(LeaseManager::position(&leases, lease)))
+    }
+
+    fn renew(&self, backend: &ipc::Backend, id: &str, lease_ms: Option<u64>) -> Result<Value, String> {
+        self.refresh(backend);
+        let mut leases = self.leases.lock().unwrap();
+        let position = {
+            let lease = leases.iter().find(|lease| lease.id == id).ok_or("Unknown lease.")?;
+            LeaseManager::position(&leases, lease)
+        };
+        let lease = leases.iter_mut().find(|lease| lease.id == id).ok_or("Unknown lease.")?;
+        if lease.state != "started" {
+            return Err(format!("Lease is {}.", lease.state));
+        }
+        if let Some(lease_ms) = lease_ms {
+            lease.lease_ms = lease_ms.clamp(1, MAX_LEASE_MS);
+        }
+        lease.expires_at = Some(now_ms() + lease.lease_ms);
+        Ok(lease.to_json(position))
+    }
+
+    fn release(&self, backend: &ipc::Backend, id: &str) -> Result<Value, String> {
+        {
+            let mut leases = self.leases.lock().unwrap();
+            let lease = leases.iter_mut().find(|lease| lease.id == id).ok_or("Unknown lease.")?;
+            if lease.state == "queued" || lease.state == "started" {
+                lease.state = "released";
+            }
+        }
+        self.refresh(backend);
+        let leases = self.leases.lock().unwrap();
+        let lease = leases.iter().find(|lease| lease.id == id).ok_or("Unknown lease.")?;
+        Ok(lease.to_json(0))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request dispatch
+
+fn workspace_query_matches(workspace: &Value, query: &str) -> bool {
+    let field = |key: &str| workspace.get(key).and_then(Value::as_str).unwrap_or_default();
+    field("id") == query || field("name").eq_ignore_ascii_case(query)
+}
+
+fn find_workspace(store: &Store, query: &str) -> Result<Value, String> {
+    let matches: Vec<Value> = store.array("workspaces").into_iter().filter(|workspace| workspace_query_matches(workspace, query)).collect();
+    match matches.len() {
+        0 => Err(format!("Unknown workspace: {query}")),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        _ => Err(format!("Ambiguous workspace: {query}")),
+    }
+}
+
+fn group(store: &Store, query: &str) -> Result<Value, String> {
+    let matches: Vec<Value> = store.array("groups").into_iter().filter(|entry| {
+        entry.get("id").and_then(Value::as_str) == Some(query)
+            || entry.get("name").and_then(Value::as_str).map(|name| name.eq_ignore_ascii_case(query)).unwrap_or(false)
+    }).collect();
+    match matches.len() {
+        0 => Err(format!("Unknown group: {query}")),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        _ => Err(format!("Ambiguous group: {query}")),
+    }
+}
+
+/// `wsm add --group new-name` creates the group, but an ambiguous name is an error.
+fn group_or_create(store: &Store, query: &str) -> Result<Value, String> {
+    match group(store, query) {
+        Ok(found) => Ok(found),
+        Err(error) if error.starts_with("Unknown group") => {
+            let mut groups = store.array("groups");
+            let created = json!({
+                "id": ipc::new_id("group"),
+                "name": query.trim(),
+                "color": null,
+                "order": groups.len()
+            });
+            groups.push(created.clone());
+            store.set("groups", json!(groups));
+            Ok(created)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn scope_of(workspace: &Value) -> String {
+    match workspace.get("groupId").and_then(Value::as_str) {
+        Some(group) => format!("group:{group}"),
+        None => format!("workspace:{}", workspace.get("id").and_then(Value::as_str).unwrap_or_default()),
+    }
+}
+
+fn selected_workspace_ids(store: &Store, request: &Value) -> Result<Vec<String>, String> {
+    let workspace = request.get("workspace").and_then(Value::as_str);
+    let group_query = request.get("group").and_then(Value::as_str);
+    if workspace.is_some() && group_query.is_some() {
+        return Err("Choose either --workspace or --group.".into());
+    }
+    if let Some(query) = workspace {
+        return Ok(vec![find_workspace(store, query)?.get("id").and_then(Value::as_str).unwrap_or_default().to_string()]);
+    }
+    if let Some(query) = group_query {
+        let id = group(store, query)?.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        return Ok(store.array("workspaces").into_iter().filter(|workspace| workspace.get("groupId").and_then(Value::as_str) == Some(id.as_str())).filter_map(|workspace| workspace.get("id").and_then(Value::as_str).map(str::to_string)).collect());
+    }
+    Err("Select --workspace or --group.".into())
+}
+
+fn select_workspace(store: &Store, workspace: &Value) {
+    let mut ui = store.get("ui");
+    if !ui.is_object() {
+        ui = crate::store::default_ui();
+    }
+    ui["selectedWorkspaceId"] = workspace.get("id").cloned().unwrap_or(Value::Null);
+    ui["selectedGroupId"] = workspace.get("groupId").cloned().unwrap_or(json!("all"));
+    store.set("ui", ui);
+}
+
+fn focus_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// Find a stored command by id, title or name and run it through the shared
+/// command pipeline.
+fn run_stored(app: &AppHandle, backend: &ipc::Backend, workspace: &Value, query: &str, worktree: Option<&str>) -> Result<Value, String> {
+    let list = crate::commands::list_commands(workspace);
+    let mut matches: Vec<Value> = Vec::new();
+    for group in list.get("groups").and_then(Value::as_array).cloned().unwrap_or_default() {
+        for command in group.get("commands").and_then(Value::as_array).cloned().unwrap_or_default() {
+            let id = command.get("id").and_then(Value::as_str).unwrap_or_default();
+            let title = command.get("title").and_then(Value::as_str).unwrap_or_default();
+            let name = command.get("name").and_then(Value::as_str).unwrap_or_default();
+            if id == query || title.eq_ignore_ascii_case(query) || name.eq_ignore_ascii_case(query) {
+                matches.push(command);
+            }
+        }
+    }
+    let command = match matches.len() {
+        0 => return Err(format!("Unknown command: {query}")),
+        1 => matches.remove(0),
+        _ => return Err(format!("Ambiguous command: {query}")),
+    };
+    let id = command.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+    ipc::run_command(app, backend, &id, worktree)
+}
+
+fn quote_argv(argv: &[String]) -> String {
+    if argv.len() == 1 {
+        return argv[0].clone();
+    }
+    if cfg!(target_os = "windows") {
+        argv.iter().map(|arg| if arg.contains(' ') { format!("\"{}\"", arg.replace('"', "\"\"")) } else { arg.clone() }).collect::<Vec<_>>().join(" ")
+    } else {
+        argv.iter().map(|arg| format!("'{}'", arg.replace('\'', "'\\''"))).collect::<Vec<_>>().join(" ")
+    }
+}
+
+fn start_custom(app: &AppHandle, backend: &ipc::Backend, request: &Value) -> Result<Value, String> {
+    let cwd = request.get("cwd").and_then(Value::as_str).ok_or("A workspace path is required.")?;
+    let cwd = std::fs::canonicalize(cwd).map_err(|error| format!("cwd must be a directory: {error}"))?;
+    let cwd_text = cwd.to_string_lossy().to_string();
+    let argv: Vec<String> = request.get("argv").and_then(Value::as_array).map(|argv| argv.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    if argv.is_empty() {
+        return Err("Pass a command after --.".into());
+    }
+    let workspace = backend
+        .store
+        .array("workspaces")
+        .into_iter()
+        .filter(|workspace| {
+            let root = workspace.get("rootPath").and_then(Value::as_str).unwrap_or_default();
+            cwd_text == root || cwd_text.starts_with(&format!("{}/", root.trim_end_matches('/')))
+        })
+        .max_by_key(|workspace| workspace.get("rootPath").and_then(Value::as_str).unwrap_or_default().len())
+        .unwrap_or_else(|| {
+            let scanned = crate::scan::scan_workspace(&cwd_text, None);
+            ipc::upsert_workspace(&backend.store, scanned)
+        });
+    let workspace_id = workspace.get("id").and_then(Value::as_str).unwrap_or_default();
+    let shell_line = quote_argv(&argv);
+    let title = request.get("label").and_then(Value::as_str).unwrap_or(&shell_line).to_string();
+    let session_id = ipc::new_id("session");
+    let created = ipc::now_ms() as u64;
+    let session = json!({
+        "id": session_id,
+        "projectId": null,
+        "workspaceId": workspace_id,
+        "commandId": format!("{workspace_id}::custom::{session_id}"),
+        "title": title,
+        "pinned": false,
+        "workspacePaused": false,
+        "worktreePath": cwd_text,
+        "cwd": cwd_text,
+        "shellLine": shell_line,
+        "pythonEnvironment": null,
+        "status": "running",
+        "createdAt": created,
+        "updatedAt": created,
+        "exitCode": null,
+        "buffer": "",
+        "restorable": true
+    });
+    backend.store.push_entry("terminals", session.clone());
+    let step = json!({ "shellLine": session["shellLine"], "cwd": session["cwd"], "pythonEnvironment": Value::Null });
+    ipc::spawn_step(app, &backend.pty, &backend.store, &session_id, &step, None)?;
+    select_workspace(&backend.store, &workspace);
+    Ok(json!({ "sessionId": session_id }))
+}
+
+fn dispatch(app: &AppHandle, backend: &ipc::Backend, leases: &LeaseManager, request: &Value) -> Result<Value, String> {
+    let action = request.get("action").and_then(Value::as_str).unwrap_or_default();
+    let changed = |session: Option<&str>| {
+        let _ = app.emit("app:changed", json!({ "sessionId": session }));
+    };
+    match action {
+        "ping" => Ok(json!({ "running": true })),
+        "sessions" => {
+            let ids: Option<Vec<String>> = if request.get("workspace").is_some() || request.get("group").is_some() {
+                Some(selected_workspace_ids(&backend.store, request)?)
+            } else { None };
+            let running = request.get("running").and_then(Value::as_bool).unwrap_or(false);
+            Ok(json!(ipc::terminal_sessions(&backend.store).into_iter().filter(|session| {
+                let workspace = session.get("workspaceId").and_then(Value::as_str).unwrap_or_default();
+                (ids.as_ref().map(|ids| ids.iter().any(|id| id == workspace)).unwrap_or(true))
+                    && (!running || session.get("status").and_then(Value::as_str) == Some("running"))
+            }).map(|mut session| {
+                if let Some(object) = session.as_object_mut() { object.remove("buffer"); }
+                session
+            }).collect::<Vec<_>>()))
+        }
+        "output" => {
+            let id = request.get("sessionId").and_then(Value::as_str).ok_or("Unknown session.")?;
+            let session = backend.store.array("terminals").into_iter().find(|session| session.get("id").and_then(Value::as_str) == Some(id)).ok_or("Unknown session.")?;
+            let limit = request.get("limitKb").and_then(Value::as_u64).unwrap_or(16).clamp(1, 256) as usize;
+            let buffer = session.get("buffer").and_then(Value::as_str).unwrap_or_default();
+            let mut bytes = buffer.as_bytes();
+            if bytes.len() > limit * 1024 { bytes = &bytes[bytes.len() - limit * 1024..]; }
+            Ok(json!({ "sessionId": id, "output": String::from_utf8_lossy(bytes) }))
+        }
+        "focus" => {
+            let workspace = if let Some(query) = request.get("workspace").and_then(Value::as_str) {
+                Some(find_workspace(&backend.store, query)?)
+            } else if let Some(session_id) = request.get("sessionId").and_then(Value::as_str) {
+                let session = backend.store.array("terminals").into_iter().find(|session| session.get("id").and_then(Value::as_str) == Some(session_id)).ok_or("Unknown session.")?;
+                let workspace = session.get("workspaceId").and_then(Value::as_str).unwrap_or_default();
+                Some(find_workspace(&backend.store, workspace)?)
+            } else { None };
+            if let Some(workspace) = workspace { select_workspace(&backend.store, &workspace); }
+            focus_window(app);
+            changed(request.get("sessionId").and_then(Value::as_str));
+            Ok(json!({ "focused": true }))
+        }
+        "add" => {
+            let cwd = request.get("cwd").and_then(Value::as_str).ok_or("A workspace path is required.")?;
+            let root = std::fs::canonicalize(cwd).map_err(|error| error.to_string())?;
+            let root = root.to_string_lossy().to_string();
+            let existing = backend.store.array("workspaces").into_iter().find(|workspace| workspace.get("rootPath").and_then(Value::as_str) == Some(root.as_str()));
+            let group_id = request.get("group").and_then(Value::as_str).map(|query| {
+                group_or_create(&backend.store, query).map(|entry| entry.get("id").cloned().unwrap_or(Value::Null))
+            }).transpose()?.or_else(|| existing.as_ref().and_then(|workspace| workspace.get("groupId").cloned()));
+            let scanned = crate::scan::scan_workspace(&root, group_id.as_ref().and_then(Value::as_str));
+            let mut workspace = scanned;
+            workspace["groupId"] = group_id.unwrap_or(Value::Null);
+            if let Some(name) = request.get("name").and_then(Value::as_str) {
+                workspace["name"] = json!(name);
+                workspace["nameOverride"] = json!(name);
+            }
+            let workspace = match existing {
+                Some(existing) => ipc::merge_scanned(existing, workspace),
+                None => workspace,
+            };
+            let workspace = ipc::upsert_workspace(&backend.store, workspace);
+            select_workspace(&backend.store, &workspace);
+            changed(None);
+            Ok(workspace)
+        }
+        "start" => {
+            let result = if request.get("cwd").and_then(Value::as_str).is_some() {
+                start_custom(app, backend, request)?
+            } else {
+                let query = request.get("command").and_then(Value::as_str).ok_or("A stored command is required.")?;
+                let workspace = find_workspace(&backend.store, request.get("workspace").and_then(Value::as_str).unwrap_or_default())?;
+                let session = run_stored(app, backend, &workspace, query, request.get("worktree").and_then(Value::as_str))?;
+                select_workspace(&backend.store, &workspace);
+                json!({ "sessionId": session.get("id") })
+            };
+            changed(result.get("sessionId").and_then(Value::as_str));
+            Ok(result)
+        }
+        "run" => {
+            let query = request.get("command").and_then(Value::as_str).ok_or("A stored command is required.")?;
+            let workspace = find_workspace(&backend.store, request.get("workspace").and_then(Value::as_str).unwrap_or_default())?;
+            run_stored(app, backend, &workspace, query, request.get("worktree").and_then(Value::as_str))
+        }
+        "stop" => {
+            if let Some(session_id) = request.get("sessionId").and_then(Value::as_str) {
+                let _ = backend.pty.kill(session_id);
+                backend.store.update_entry("terminals", session_id, |entry| entry["status"] = json!("stopped"));
+                changed(Some(session_id));
+                return Ok(json!({ "stopped": true }));
+            }
+            let ids = selected_workspace_ids(&backend.store, request)?;
+            for id in ids {
+                ipc::pause_workspace(backend, &id);
+            }
+            changed(None);
+            Ok(json!({ "stopped": true }))
+        }
+        "pause" | "resume" => {
+            let ids = selected_workspace_ids(&backend.store, request)?;
+            let mut sessions = Vec::new();
+            for id in ids {
+                if action == "pause" {
+                    sessions.extend(ipc::pause_workspace(backend, &id));
+                } else {
+                    let result = ipc::resume_workspace(app, backend, &id)?;
+                    sessions.extend(result.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default());
+                }
+            }
+            changed(None);
+            Ok(json!(sessions))
+        }
+        "kill-all" => {
+            for session in backend.store.array("terminals") {
+                if let Some(id) = session.get("id").and_then(Value::as_str) {
+                    let _ = backend.pty.kill(id);
+                }
+            }
+            changed(None);
+            Ok(json!({ "stopped": true }))
+        }
+        "acquire" => {
+            let ids = selected_workspace_ids(&backend.store, request)?;
+            let scope = if request.get("group").is_some() {
+                let id = group(&backend.store, request.get("group").and_then(Value::as_str).unwrap_or_default())?.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+                format!("group:{id}")
+            } else {
+                scope_of(&find_workspace(&backend.store, &ids[0])?)
+            };
+            let workspace_ids: Vec<String> = backend.store.array("workspaces").into_iter().filter(|workspace| scope_of(workspace) == scope).filter_map(|workspace| workspace.get("id").and_then(Value::as_str).map(str::to_string)).collect();
+            let lease_ms = request.get("leaseMs").and_then(Value::as_u64).unwrap_or(0).clamp(1, MAX_LEASE_MS);
+            Ok(leases.acquire(backend, scope, workspace_ids, lease_ms, request.get("label").and_then(Value::as_str).map(str::to_string)))
+        }
+        "lease-status" => leases.status(backend, request.get("leaseId").and_then(Value::as_str).ok_or("A lease ID is required.")?),
+        "renew" => leases.renew(backend, request.get("leaseId").and_then(Value::as_str).ok_or("A lease ID is required.")?, request.get("leaseMs").and_then(Value::as_u64)),
+        "release" => leases.release(backend, request.get("leaseId").and_then(Value::as_str).ok_or("A lease ID is required.")?),
+        other => Err(format!("Unknown app action: {other}")),
+    }
+}
+
+fn handle_connection(
+    stream: TcpStream,
+    app: &AppHandle,
+    backend: &ipc::Backend,
+    leases: &LeaseManager,
+    queue: &Mutex<()>,
+    token: &str,
+    store_path: &Path,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(TIMEOUT_MS)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(TIMEOUT_MS)));
+    let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone stream"));
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let newline = loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break None,
+            Ok(read) => {
+                buffer.extend_from_slice(&chunk[..read]);
+                if buffer.len() > MAX_REQUEST_BYTES {
+                    respond(stream, Err("Request exceeds 64 KiB.".to_string()));
+                    return;
+                }
+                if let Some(index) = buffer.iter().position(|byte| *byte == b'\n') {
+                    break Some(index);
+                }
+            }
+            Err(_) => return,
+        }
+    };
+    let Some(newline) = newline else { return };
+    if !buffer[newline + 1..].iter().all(|byte| byte.is_ascii_whitespace()) {
+        respond(stream, Err("One request per connection is allowed.".to_string()));
+        return;
+    }
+    let payload: Value = match serde_json::from_slice(&buffer[..newline]) {
+        Ok(payload) => payload,
+        Err(_) => {
+            respond(stream, Err("Invalid request.".to_string()));
+            return;
+        }
+    };
+    let sent_token = payload.get("token").and_then(Value::as_str).unwrap_or_default();
+    if !constant_time_equal(sent_token.as_bytes(), token.as_bytes()) {
+        respond(stream, Err("Invalid token.".to_string()));
+        return;
+    }
+    let sent_store = payload.get("storePath").and_then(Value::as_str).unwrap_or_default();
+    if sent_store.is_empty() || !same_store_path(Path::new(sent_store), store_path) {
+        respond(stream, Err("Running Workspace Manager uses a different store.".to_string()));
+        return;
+    }
+    let Some(request) = payload.get("request").cloned() else {
+        respond(stream, Err("Invalid request.".to_string()));
+        return;
+    };
+    if request.get("action").and_then(Value::as_str).is_none() {
+        respond(stream, Err("Invalid request.".to_string()));
+        return;
+    }
+    let concurrent = matches!(request.get("action").and_then(Value::as_str), Some("run" | "lease-status" | "renew" | "release" | "ping"));
+    let result = if concurrent {
+        dispatch(app, backend, leases, &request)
+    } else {
+        let _guard = queue.lock().unwrap();
+        dispatch(app, backend, leases, &request)
+    };
+    respond(stream, result);
+}
+
+fn respond(mut stream: TcpStream, result: Result<Value, String>) {
+    let response = match result {
+        Ok(value) => json!({ "ok": true, "result": value }),
+        Err(error) => json!({ "ok": false, "error": error }),
+    };
+    let _ = stream.write_all(format!("{response}\n").as_bytes());
+    let _ = stream.flush();
+}
+
+pub struct CliServer {
+    endpoint_path: PathBuf,
+    token: String,
+}
+
+impl CliServer {
+    pub fn close(&self) {
+        if let Ok(raw) = std::fs::read_to_string(&self.endpoint_path) {
+            if let Ok(current) = serde_json::from_str::<Value>(&raw) {
+                if current.get("token").and_then(Value::as_str) == Some(self.token.as_str()) {
+                    let _ = std::fs::remove_file(&self.endpoint_path);
+                }
+            }
+        }
+    }
+}
+
+/// Bind 127.0.0.1:0, write cli.json next to the store and serve requests.
+pub fn start(app: AppHandle, backend: ipc::Backend) -> Result<CliServer, String> {
+    let store_path = canonical_store_path(&backend.store.path());
+    let endpoint_path = store_path.parent().ok_or("The store has no folder.")?.join("cli.json");
+    let token = random_token();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|error| format!("Unable to bind the app CLI endpoint: {error}"))?;
+    let port = listener.local_addr().map_err(|error| error.to_string())?.port();
+    write_endpoint(&endpoint_path, port, &token, &store_path)?;
+
+    let leases = Arc::new(LeaseManager::new());
+    let timer_leases = Arc::clone(&leases);
+    let timer_backend = backend.clone();
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_millis(1000));
+        timer_leases.refresh(&timer_backend);
+    });
+
+    let server_token = token.clone();
+    let queue = Arc::new(Mutex::new(()));
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let app = app.clone();
+            let backend = backend.clone();
+            let leases = Arc::clone(&leases);
+            let queue = Arc::clone(&queue);
+            let token = server_token.clone();
+            let store_path = store_path.clone();
+            thread::spawn(move || handle_connection(stream, &app, &backend, &leases, &queue, &token, &store_path));
+        }
+    });
+    Ok(CliServer { endpoint_path, token })
+}

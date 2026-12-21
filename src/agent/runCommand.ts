@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { constants, platform } from 'node:os'
 import type { CommandExecutionPlan, CommandRunPlan, ShellPreference } from '@shared/types'
 import { buildShellEnv, getCommandInvocation, toChildProcessArgs } from '@shared/shellEnv'
-import { killProcessTree } from '@main/services/processTree'
+import { killProcessTree } from './services/processTree'
 import { isLongRunningRunPlan } from '@shared/terminalExecution'
 
 export const DEFAULT_RUN_TIMEOUT_MS = 120_000

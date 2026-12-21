@@ -7,6 +7,7 @@ import '@xterm/xterm/css/xterm.css'
 import ReactDOM from 'react-dom/client'
 import { App } from '@renderer/App'
 import { prepareWorkspaceApi } from '@renderer/browser/webPreview'
+import { hasTauriApi, installTauriWorkspaceApi } from '@renderer/tauri/workspaceApi'
 import '@renderer/styles.css'
 import appLogo from '../../assets/logo.png'
 
@@ -19,10 +20,11 @@ if (!favicon.parentNode) {
 }
 
 const root = ReactDOM.createRoot(document.getElementById('root')!)
-// The web preview installs its demo API before rendering. In Electron the
-// condition is compiled away, so the demo module never enters the bundle.
+// The desktop shell installs its real API, and the web preview its demo API,
+// before rendering.
 if (import.meta.env.VITE_WORKSPACE_MANAGER_WEB_PREVIEW === 'true') {
   void prepareWorkspaceApi(true).then(() => root.render(<App />))
 } else {
+  if (hasTauriApi()) installTauriWorkspaceApi()
   root.render(<App />)
 }

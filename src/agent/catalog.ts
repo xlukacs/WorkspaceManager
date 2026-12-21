@@ -1,5 +1,5 @@
-import { listWorkspaceCommands as commandList, resolveRunPlan } from '@main/services/workspaceCommands'
-import { resolveRunWorktreePath } from '@main/services/runWorktree'
+import { listWorkspaceCommands as commandList, resolveRunPlan } from './services/workspaceCommands'
+import { resolveRunWorktreePath } from './services/runWorktree'
 import { runActionCommandId } from '@shared/runActions'
 import { decodeWorkspaceState, legacyWorkspaceView } from '@shared/workspaceModel'
 import { stateToDisk } from '@shared/persistedState'

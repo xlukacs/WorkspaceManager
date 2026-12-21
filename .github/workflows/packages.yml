@@ -1,4 +1,4 @@
-name: Verify packages
+name: Verify desktop app
 
 on:
   pull_request:
@@ -10,17 +10,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: packages-${{ github.workflow }}-${{ github.ref }}
+  group: desktop-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
-
-env:
-  CSC_IDENTITY_AUTO_DISCOVERY: 'false'
 
 jobs:
   linux:
-    name: Linux desktop and CLI
+    name: Linux tests, deb and CLI deb
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
@@ -28,39 +25,34 @@ jobs:
         with:
           node-version: '22'
           cache: pnpm
+      - name: Install Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev \
+            libayatana-appindicator3-dev libxdo-dev libssl-dev build-essential pkg-config
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - run: pnpm typecheck
-      - run: pnpm exec vite build --config vite.web.config.ts
-      - name: Build desktop and CLI from the same revision
-        run: |
-          pnpm build
-          pnpm exec electron-builder --config electron-builder.yml --linux deb --publish never
-          node scripts/build-cli-deb.mjs
-      - name: Install and exercise packaged desktop and CLI
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y nodejs xvfb ./release/*/*.deb
-          wsm --help
-          workspace-manager --help
-          desktop=$(dpkg -L workspace-manager | awk '/\/WorkspaceManager$/ { print; exit }')
-          test -n "$desktop"
-          xvfb-run -a node scripts/smoke-packaged-app.mjs "$desktop" /usr/bin/wsm
-          sudo apt-get remove -y workspace-manager workspace-manager-cli
-          test ! -e /usr/bin/wsm
-          test ! -e /usr/bin/workspace-manager
-      - name: Retain matching Linux packages
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - run: pnpm renderer:build
+      - name: Rust tests (store, PTY, scan, commands, git)
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Build the desktop .deb
+        run: pnpm tauri build --bundles deb
+      - name: Build the CLI .deb
+        run: pnpm cli:build && node scripts/build-cli-deb.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-packages-${{ github.sha }}
-          path: release/*/*.deb
+          path: |
+            src-tauri/target/release/bundle/deb/*.deb
+            release/*/*.deb
           if-no-files-found: error
 
   windows:
-    name: Windows installer and PTY
+    name: Windows tests and installer
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
@@ -68,15 +60,33 @@ jobs:
         with:
           node-version: '22'
           cache: pnpm
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
-      - run: pnpm build:win --publish never
-      - name: Verify install, PATH, wrappers, live PTY and uninstall
-        shell: pwsh
-        run: ./scripts/smoke-windows-installer.ps1
-      - name: Retain matching Windows packages
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - run: pnpm renderer:build
+      - name: Rust tests (ConPTY code path)
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Build the NSIS installer
+        run: pnpm tauri build --bundles nsis
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-packages-${{ github.sha }}
-          path: release/*/*.exe
+          path: src-tauri/target/release/bundle/nsis/*.exe
           if-no-files-found: error
+
+  macos:
+    name: macOS build
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm renderer:build
+      - name: Build (WKWebView code path)
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml

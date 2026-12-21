@@ -13,7 +13,7 @@ import {
   resolveRunnable,
   WorktreeNotFoundError
 } from '@agent/catalog'
-import { legacyCommandWorkspace } from '@main/services/workspaceCommands'
+import { legacyCommandWorkspace } from './services/workspaceCommands'
 import type { LegacyWorkspaceRecord, LegacyState } from '@shared/types'
 
 function workspace(overrides: Partial<LegacyWorkspaceRecord> & Pick<LegacyWorkspaceRecord, 'id' | 'name' | 'rootPath'>): LegacyWorkspaceRecord {

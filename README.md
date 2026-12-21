@@ -1,12 +1,14 @@
 # Workspace Manager
 
-Electron app for managing local development workspaces.
+Tauri 2 desktop app for managing local development workspaces, with a Rust backend and a React renderer.
 
 ## Development
 
+See [the Tauri migration notes](docs/tauri-migration.md) for the architecture and remaining parity gaps.
+
 Use `pnpm install` to install dependencies.
 
-Use `pnpm dev` to run the Electron app in development mode.
+Use `pnpm dev` to run the desktop app in development mode (Tauri + WebKitGTK/WKWebView/WebView2). On Linux install `libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev libxdo-dev libssl-dev build-essential pkg-config` first.
 
 Use `pnpm test` to run the test suite.
 
@@ -29,14 +31,14 @@ and folder in the selected checkout. An explicit `install` script takes its plac
 
 ### Install the CLI (.deb)
 
-This is a separate package from the Electron app, named `workspace-manager-cli`, so you can install and upgrade it with dpkg:
+This is a separate package from the desktop app, named `workspace-manager-cli`, so you can install and upgrade it with dpkg:
 
 ```bash
 pnpm build:cli-deb
 sudo dpkg -i release/<version>/workspace-manager-cli_<version>_all.deb
 ```
 
-`pnpm build:linux` also builds this deb next to the desktop app installer. Upgrade by installing a newer (or the same) `workspace-manager-cli_*.deb` the same way. The package depends on `nodejs` (>= 18) and puts `workspace-manager` and `wsm` on your PATH.
+`pnpm build:linux` also builds this deb next to the desktop app installer (the desktop `.deb` lands in `src-tauri/target/release/bundle/deb/`). Upgrade by installing a newer (or the same) `workspace-manager-cli_*.deb` the same way. The package depends on `nodejs` (>= 18) and puts `workspace-manager` and `wsm` on your PATH.
 
 Start a local HTTP MCP server that uses your user store and host toolchain:
 
@@ -95,31 +97,19 @@ The default Docker network supports catalog inspection and dry runs. Command exe
 
 ## Build Outputs
 
-Use `pnpm build` to compile the Electron app into `out/` and the agent CLI into `out/cli/`.
+The desktop app is Tauri 2 in `src-tauri/` (Rust), with the React UI in `src/renderer/`.
 
-Use `pnpm build:win` on Windows to package both an NSIS installer and a portable `.exe` into `release/<version>/`.
+Use `pnpm renderer:build` to build the renderer into `out/renderer/`, and `pnpm build` to build the renderer, the agent CLI (`out/cli/`) and the desktop bundles.
 
-Use `pnpm build:linux` on Linux to package the desktop `.deb` and the CLI `.deb` into `release/<version>/`.
+Use `pnpm build:win` on Windows to build the NSIS installer, and `pnpm build:linux` on Linux to build the desktop `.deb` plus the CLI `.deb`. Tauri writes its bundles under `src-tauri/target/release/bundle/`; the CLI `.deb` goes to `release/<version>/`.
 
-The **Verify packages** GitHub Actions workflow builds both platforms from the
-same revision. Its Linux job runs the tests, installs both `.deb` packages and
-exercises the packaged desktop/CLI. Its Windows job runs the NSIS installer,
-checks both CLI aliases and user PATH, exercises the installed desktop with a
-real PTY, then checks reinstall and uninstall cleanup. Successful jobs retain
-their packages as workflow artifacts, named with the source revision.
+The **Verify desktop app** GitHub Actions workflow builds Linux, Windows and macOS from the same revision. Linux runs the TypeScript and Rust tests, then builds the desktop and CLI `.deb` packages. Windows runs the tests and builds the NSIS installer. macOS compile-checks the WKWebView code path. Successful jobs retain their packages as workflow artifacts, named with the source revision.
 
-Download both platforms' artifacts from one successful run when preparing a
-release. Upgrade the Linux desktop and CLI together, then restart the desktop.
-The workflow builds unsigned Windows packages and does not publish a release.
-See [the integration plan](docs/integration-plan.md) for acceptance status.
+Download the artifacts from one successful run when preparing a release. Upgrade the Linux desktop and CLI together, then restart the desktop. The workflow builds unsigned packages and does not publish a release. See [the integration plan](docs/integration-plan.md) for acceptance status.
 
 ## Windows Build Prerequisites
 
-`pnpm build:win` uses `build/icon.ico`, generated from `src/assets/logo.png`. Linux packaging uses `build/icon.png`.
-
-The Windows package path is built on top of the existing Electron bundle and packages the existing installed dependencies without forcing an extra native rebuild step. Packaging uses electron-builder’s `win-codesign` 1.1.0 zip toolset and a pnpm patch so Windows rcedit runs `rcedit.exe` directly. Without that patch, electron-builder’s native `app-builder rcedit` always unpacks `winCodeSign-2.6.0.7z`, which stores macOS dylibs as NTFS symbolic links and fails on locked-down company accounts. Run `pnpm install` after pulling so the patch applies. If an older `build:win` already failed while unpacking `winCodeSign`, you can delete `%LOCALAPPDATA%/electron-builder/Cache/winCodeSign`; it is not required once rcedit no longer uses that archive.
-
-`node-pty` is already installed as part of `pnpm install`, and this project now tells `electron-builder` to skip the additional rebuild pass that can fail on Windows machines missing the Spectre-mitigated MSVC libraries.
+Install Rust (stable, MSVC toolchain) and the WebView2 runtime (included in Windows 11), then run `pnpm install`. Tauri uses the icons in `src-tauri/icons/`; regenerate them from `src/assets/logo.png` with `pnpm tauri icon src/assets/logo.png` if the branding changes.
 
 Build from Windows for the most reliable packaging result.
 
@@ -151,11 +141,10 @@ another catalog just because its file is in the same directory. Update the CLI
 and restart the desktop app together when upgrading to this store-bound protocol;
 old endpoint files without a store identity are rejected.
 
-Windows setup installs `wsm.ps1` (PowerShell) and `wsm.cmd` (Command Prompt) on
-the user PATH, using the bundled Electron runtime. PowerShell must use the
-`.ps1` wrapper; `wsm.cmd` in GitHub Copilot or VS Code ConPTY fails with
-Access Denied 0x5. On Linux, install both the desktop `.deb`
-and the existing CLI `.deb` to use `wsm start` with the desktop app.
+On Windows the `wsm` CLI wrapper is still packaged separately from the desktop
+installer (a follow-up in the Tauri migration). On Linux, install both the
+desktop `.deb` and the existing CLI `.deb` to use `wsm start` with the desktop
+app.
 
 ### Exclusive environment queues
 

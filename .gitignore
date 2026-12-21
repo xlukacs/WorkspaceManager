@@ -42,6 +42,10 @@ build/Release
 node_modules/
 jspm_packages/
 
+# Tauri
+src-tauri/target
+src-tauri/gen
+
 # Snowpack dependency directory (https://snowpack.dev/)
 web_modules/
 

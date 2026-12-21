@@ -1,21 +1,31 @@
 {
-  "extends": "@electron-toolkit/tsconfig/tsconfig.web.json",
   "compilerOptions": {
-    "baseUrl": ".",
+    "target": "ES2022",
+    "module": "ESNext",
     "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUnusedLocals": false,
+    "noUnusedParameters": false,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "baseUrl": ".",
     "paths": {
-      "@main/*": ["src/main/*"],
-      "@preload/*": ["src/preload/*"],
       "@renderer/*": ["src/renderer/src/*"],
       "@shared/*": ["src/shared/*"]
-    }
+    },
+    "types": ["vite/client"]
   },
   "include": [
     "src/shared/**/*.ts",
     "src/shared/**/*.d.ts",
     "src/renderer/src/**/*.ts",
     "src/renderer/src/**/*.tsx",
-    "src/preload/**/*.ts",
     "src/vite-env.d.ts"
   ]
 }
