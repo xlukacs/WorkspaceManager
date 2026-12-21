@@ -306,7 +306,7 @@ fn run_command(app: &AppHandle, backend: &Backend, command_id: &str, worktree: O
     let steps = plan.get("steps").and_then(Value::as_array).cloned().unwrap_or_default();
     let step = steps.first().cloned().unwrap_or(Value::Null);
     let created = now_ms() as u64;
-    let session_id = format!("tauri-session-{created}-{}", created % 10_000);
+    let session_id = new_id("tauri-session");
     let session = json!({
         "id": session_id,
         "projectId": null,
@@ -331,12 +331,32 @@ fn run_command(app: &AppHandle, backend: &Backend, command_id: &str, worktree: O
     Ok(session)
 }
 
+/// Channels whose result is worth writing to disk when WSM_SPIKE_WRITE is on.
+fn persists(channel: &str) -> bool {
+    channel.starts_with("groups.")
+        || channel.starts_with("links.")
+        || matches!(
+            channel,
+            "workspaces.rename"
+                | "workspaces.move"
+                | "workspaces.remove"
+                | "workspaces.setOpenTarget"
+                | "workspaces.toggleFavoriteCommand"
+                | "workspaces.setCommandChain"
+                | "workspaces.setRunConfiguration"
+                | "workspaces.setPinnedEndpoints"
+                | "workspaces.add"
+                | "settings.update"
+                | "system.clearMigrationNotes"
+        )
+}
+
 pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value]) -> Result<Value, String> {
     let arg = |index: usize| args.get(index).cloned().unwrap_or(Value::Null);
     let arg_str = |index: usize| arg(index).as_str().map(str::to_string).unwrap_or_default();
     let store = &backend.store;
 
-    match channel {
+    let result = match channel {
         "settings.get" => {
             let settings = store.get("settings");
             Ok(if settings.is_null() { default_settings() } else { settings })
@@ -798,5 +818,9 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
         }
 
         other => Err(format!("Not ported in the Tauri spike: {other}")),
+    };
+    if result.is_ok() && persists(channel) {
+        store.save();
     }
+    result
 }

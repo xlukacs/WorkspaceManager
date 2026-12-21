@@ -52,6 +52,14 @@ impl Store {
         Ok(Store { path, state: Mutex::new(state) })
     }
 
+    /// A store that serves defaults when the file is unreadable or invalid.
+    pub fn empty() -> Self {
+        Store {
+            path: resolve_store_path().unwrap_or_else(|_| PathBuf::from("workspace-manager.json")),
+            state: Mutex::new(json!({})),
+        }
+    }
+
     pub fn path(&self) -> &PathBuf {
         &self.path
     }
@@ -68,12 +76,13 @@ impl Store {
         if let Some(object) = self.state.lock().unwrap().as_object_mut() {
             object.insert(key.to_string(), value);
         }
-        self.persist();
+        self.save();
     }
 
     /// Opt-in disk persistence for the spike (WSM_SPIKE_WRITE=1). Off by default
-    /// so experimenting never touches the real workspace manager store.
-    fn persist(&self) {
+    /// so experimenting never touches the real workspace manager store. Terminal
+    /// buffers are excluded: they change on every output chunk.
+    pub fn save(&self) {
         if std::env::var("WSM_SPIKE_WRITE").as_deref() != Ok("1") {
             return;
         }

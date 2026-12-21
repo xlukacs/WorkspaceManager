@@ -26,7 +26,7 @@ function subscribe<T>(event: string, callback: (payload: T) => void) {
   void tauri().event.listen(event, (received) => callback(received.payload as T)).then((stop) => {
     if (disposed) stop()
     else unlisten = stop
-  })
+  }).catch(() => undefined)
   return () => {
     disposed = true
     unlisten?.()

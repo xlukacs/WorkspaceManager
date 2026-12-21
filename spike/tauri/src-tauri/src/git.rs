@@ -363,7 +363,6 @@ pub fn cleanup_worktrees(
     mut on_progress: impl FnMut(usize, usize, &[String], &[String], Option<&str>),
 ) -> CleanupResult {
     let requested: Option<Vec<String>> = requested.map(|paths| paths.iter().map(|path| normalize(path)).collect());
-    let protect = options.protect_paths.clone();
     let worktrees: Vec<Value> = list_worktrees(root)
         .into_iter()
         .filter(|worktree| match &requested {
@@ -415,6 +414,5 @@ pub fn cleanup_worktrees(
     }
 
     let _ = run_git(root, &["worktree", "prune", "--expire", "now"]);
-    let _ = protect;
     CleanupResult { removed_paths, skipped, errors }
 }

@@ -107,7 +107,11 @@ fn main() {
     if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
-    let backend = Backend { store: Arc::new(Store::load().expect("load workspace store")), pty: PtyManager::default() };
+    let store = Store::load().unwrap_or_else(|error| {
+        eprintln!("[spike] {error}; starting with an empty store");
+        Store::empty()
+    });
+    let backend = Backend { store: Arc::new(store), pty: PtyManager::default() };
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(backend)
