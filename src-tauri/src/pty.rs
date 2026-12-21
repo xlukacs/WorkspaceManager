@@ -26,7 +26,7 @@ struct PtySession {
 /// Electron app worked around the same behavior in processTree.ts.
 #[cfg(target_os = "windows")]
 fn close_windows_session(session: PtySession) {
-    let PtySession { master, writer, killer, pid, .. } = session;
+    let PtySession { master, writer, mut killer, pid, .. } = session;
     std::thread::spawn(move || {
         if pid != 0 {
             if let Ok(mut child) = std::process::Command::new("taskkill")
