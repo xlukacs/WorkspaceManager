@@ -20,6 +20,34 @@ struct PtySession {
     generation: u64,
 }
 
+/// Kill the tree, then close the console in a background thread. On Windows,
+/// ClosePseudoConsole (dropping the master) blocks until every attached
+/// process has exited before Windows 11 24H2, which freezes the app - the
+/// Electron app worked around the same behavior in processTree.ts.
+#[cfg(target_os = "windows")]
+fn close_windows_session(session: PtySession) {
+    let PtySession { master, writer, killer, pid, .. } = session;
+    std::thread::spawn(move || {
+        if pid != 0 {
+            if let Ok(mut child) = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while child.try_wait().ok().flatten().is_none() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                let _ = child.kill();
+            }
+        }
+        let _ = killer.kill();
+        drop(writer);
+        drop(master);
+    });
+}
+
 /// The process group a pid belongs to (Linux reads /proc, others ask ps).
 #[cfg(not(target_os = "windows"))]
 fn process_group_of(pid: u32) -> Option<i32> {
@@ -41,19 +69,11 @@ fn process_group_of(pid: u32) -> Option<i32> {
 
 /// Stop the whole process tree, not just the shell. A dev server's children
 /// outlive the shell otherwise, exactly like the Electron app's processTree.ts.
+#[cfg(not(target_os = "windows"))]
 fn kill_process_tree(pid: u32) {
     if pid == 0 {
         return;
     }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
-    #[cfg(not(target_os = "windows"))]
     {
         // Only signal the process group when it is really our child's own
         // session: never a group that belongs to someone else.
@@ -174,17 +194,21 @@ impl PtyManager {
     }
 
     pub fn kill(&self, id: &str) -> Result<(), String> {
-        let mut session = self
+        let session = self
             .sessions
             .lock()
             .unwrap()
             .remove(id)
             .ok_or_else(|| format!("Unknown pty: {id}"))?;
-        // Kill the tree first: on Windows ClosePseudoConsole can block until
-        // every attached process exits (processTree.ts documents this).
-        kill_process_tree(session.pid);
-        // The child is usually gone already; closing the pty is best-effort.
-        let _ = session.killer.kill();
+        #[cfg(target_os = "windows")]
+        close_windows_session(session);
+        #[cfg(not(target_os = "windows"))]
+        {
+            kill_process_tree(session.pid);
+            // The child is usually gone already; closing the pty is best-effort.
+            let mut session = session;
+            let _ = session.killer.kill();
+        }
         Ok(())
     }
 
