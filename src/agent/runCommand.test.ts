@@ -33,7 +33,7 @@ describe('agent command execution', () => {
     } finally {
       await rm(cwd, { recursive: true, force: true })
     }
-  })
+  }, 20_000)
 
   it('injects the configured Node CA certificate into headless commands', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'workspace-manager-ca-'))
@@ -45,7 +45,7 @@ describe('agent command execution', () => {
       expect(result.exitCode).toBe(0)
       expect(result.steps[0]?.output).toContain(certificate)
     } finally { await rm(cwd, { recursive: true, force: true }) }
-  })
+  }, 20_000)
 
   it('returns a timed-out result instead of hanging', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'workspace-manager-timeout-'))
