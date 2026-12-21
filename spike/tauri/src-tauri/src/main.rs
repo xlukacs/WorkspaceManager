@@ -99,6 +99,14 @@ static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new
 
 fn main() {
     START.get_or_init(std::time::Instant::now);
+    // WebKitGTK spends ~700 ms initializing its DMABUF renderer here (measured:
+    // 945 ms -> 256 ms to page finished). Hardware compositing is a poor trade
+    // for that on Linux, where the app already falls back to the DOM renderer.
+    // Set the variable yourself to opt out.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
     let backend = Backend { store: Arc::new(Store::load().expect("load workspace store")), pty: PtyManager::default() };
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -106,9 +114,13 @@ fn main() {
         .invoke_handler(tauri::generate_handler![ipc, pty_spawn, pty_write, pty_resize, pty_kill])
         .on_page_load(|_webview, payload| {
             // Env-gated so normal runs stay quiet.
-            if std::env::var("WSM_SPIKE_TIMING").is_ok() && matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+            let event = match payload.event() {
+                tauri::webview::PageLoadEvent::Started => "started",
+                tauri::webview::PageLoadEvent::Finished => "finished",
+            };
+            if std::env::var("WSM_SPIKE_TIMING").is_ok() {
                 let elapsed = START.get().map(|start| start.elapsed().as_millis()).unwrap_or(0);
-                println!("[timing] page finished at {elapsed} ms");
+                println!("[timing] page {event} at {elapsed} ms");
             }
         })
         .setup(|app| {

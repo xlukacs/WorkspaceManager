@@ -42,17 +42,34 @@ full app still lives in `src/`.
 | --- | --- | --- |
 | Installed size | 241 MB unpacked (234 MB runtime) | **8.1 MB** release binary, stripped (12.3 MB unstripped) + system webview |
 | App payload | 7.2 MB (`app.asar` + node-pty) | ~1 MB frontend embedded in the binary |
-| Cold start to first page load | 465-484 ms (Electron `did-finish-load`) | 929-956 ms (WebKitGTK `page finished`) |
+| Cold start to first page load | 465-484 ms (Electron `did-finish-load`) | **~250 ms** (WebKitGTK `page finished`) |
 | PTY | node-pty | `portable-pty`, 3 tests pass (output + exit code, resize, kill) |
 
 The runtime saving comes from using the OS webview (`WebKitGTK` here,
 `WebView2` on Windows, `WKWebView` on macOS) and from Rust having no bundled
 JS engine.
 
-Cold start is the counter-point: on Linux, WebKitGTK takes about twice as long
-as Electron's Chromium to show the loaded page. Size and startup trade off
-against each other here, and the Windows result (WebView2) may differ; it was
-not measured.
+Cold start needed one Linux fix: WebKitGTK spends ~700 ms initializing its
+DMABUF renderer (945 ms vs 250 ms with it disabled). `main.rs` disables it on
+Linux unless the variable is already set - the app already falls back to the DOM
+renderer there. With that, the spike loads its page in ~250 ms, about twice as
+fast as Electron. The Windows result (WebView2) was not measured.
+
+## Installer and updates
+
+`bundle.targets` is `all`, so the Tauri CLI produces the platform installers
+(NSIS on Windows, deb/AppImage on Linux, dmg on macOS). There is deliberately no
+updater plugin: the Electron app has no auto-updater either, and updating keeps
+working by downloading and running the new installer from GitHub releases.
+
+Verified here: `pnpm dlx @tauri-apps/cli@2 build --bundles deb` produced a
+4.7 MiB `.deb`, and extracting it into a throwaway directory and running the
+installed binary started the app in ~250 ms. The throwaway install was then
+deleted.
+
+`.github/workflows/tauri-spike.yml` builds the spike on Linux (tests and the
+deb), Windows (WebView2/ConPTY code path) and macOS (WKWebView code path) so it
+keeps compiling on platforms that cannot be exercised locally.
 
 The real renderer was verified to mount by having the page report its rendered
 text (`WSM_SPIKE_REPORT=1`). It showed the sidebar, workspace, worktrees and
@@ -119,7 +136,8 @@ Windows uses WebView2 (preinstalled on Windows 11) and the MSVC toolchain.
   (including chains), git summary, worktree create/remove/convert/cleanup and
   import are ported.
 - **Slower startup on Linux** than Electron (see the table).
-- Packaged installers, signing, updater, macOS polish.
+- Signing and notarization, the macOS/Windows installers end to end (CI only
+  compiles them).
 
 ## Next steps if this is pursued
 
