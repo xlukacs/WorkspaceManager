@@ -131,6 +131,11 @@ kbd {
   background: var(--rule-strong) padding-box;
 }
 
+.command-panel-content::-webkit-scrollbar-thumb:hover {
+  /* Keep the same size and color on hover in the Scripts panel. */
+  background: var(--rule-strong) padding-box;
+}
+
 ::-webkit-scrollbar-track {
   background: transparent;
 }
@@ -594,6 +599,9 @@ input[type='radio'] {
   display: grid;
   flex: 1 1 auto;
   justify-items: stretch;
+  /* WebKit buttons default to justify-content: center, which centers the
+     grid track and indents shorter rows. */
+  justify-content: stretch;
   gap: 2px;
   min-width: 0;
   height: auto;
@@ -2115,12 +2123,19 @@ input[type='radio'] {
 }
 
 .terminal-surface {
+  position: relative;
   flex: 1 1 auto;
   height: 100%;
   min-width: 0;
   min-height: 0;
   padding: 0;
   contain: content;
+}
+
+/* One mounted xterm per console; only the active console is displayed. */
+.terminal-instance {
+  position: absolute;
+  inset: 0;
 }
 
 .terminal-surface .xterm {
@@ -2370,23 +2385,6 @@ input[type='radio'] {
   color: var(--ink);
 }
 
-.inspector-toggle {
-  align-self: center;
-  height: 26px;
-  min-height: 0;
-  padding: 0 8px;
-  border-color: transparent;
-  background: transparent;
-  color: var(--ink-3);
-  font-size: var(--fs-sm);
-  font-weight: 400;
-}
-
-.inspector-toggle:hover:not(:disabled) {
-  background: var(--raised);
-  color: var(--ink);
-}
-
 .command-panel-shell {
   display: flex;
   flex: 1 1 auto;
@@ -2397,7 +2395,9 @@ input[type='radio'] {
 .command-panel-content {
   flex: 1 1 auto;
   min-height: 0;
-  overflow-y: auto;
+  /* Always reserve the scrollbar: it must not appear or grow on hover. */
+  overflow-y: scroll;
+  scrollbar-gutter: stable;
   padding: 10px 8px 16px;
 }
 
@@ -2429,6 +2429,10 @@ input[type='radio'] {
 
 .command-group {
   margin-top: 14px;
+  /* A big workspace has hundreds of commands; let the webview skip the
+     offscreen groups instead of laying them all out on every switch. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 220px;
 }
 
 .group-label {

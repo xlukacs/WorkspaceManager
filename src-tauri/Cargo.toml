@@ -1,0 +1,20 @@
+[package]
+name = "workspace-manager"
+version = "0.1.0"
+description = "Windows-first app for managing local development workspaces."
+edition = "2021"
+license = "MIT"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+tokio = { version = "1", features = ["sync", "net", "time", "io-util", "rt"] }
+portable-pty = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand = "0.8"
+open = "5"

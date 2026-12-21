@@ -38,7 +38,7 @@ export function getCommandInvocation(preferredShell: ShellPreference, shellLine:
   const currentPlatform = platform()
   if (currentPlatform === 'win32') {
     if (shouldRunViaWindowsCmd(preferredShell, shellLine)) {
-      // node-pty/Node re-escape argv quotes; cmd /S needs the raw command line so -f "file" is not a filename.
+      // Node re-escapes argv quotes; cmd /S needs the raw command line so -f "file" is not a filename.
       return { shell: 'cmd.exe', args: windowsCmdArgs(shellLine), windowsVerbatimArguments: true }
     }
     return { shell: 'powershell.exe', args: ['-NoLogo', '-Command', shellLine] }

@@ -8,7 +8,7 @@ import {
   worktreeLabel
 } from '@shared/worktreeExecution'
 import { ContextMenuPopover, type ContextMenuItem } from '@renderer/components/ContextMenuPopover'
-import { XTerminal, type XTerminalHandle } from '@renderer/components/XTerminal'
+import { prewarmConsole, XTerminal, type XTerminalHandle } from '@renderer/components/XTerminal'
 import { useAppStore } from '@renderer/store/useAppStore'
 
 const dockIconProps = { size: 15, strokeWidth: 1.75, 'aria-hidden': true as const }
@@ -106,6 +106,33 @@ export function TerminalDock({ workspace }: { workspace: WorkspaceRecord }) {
   const contextSession = contextMenu
     ? terminals.find((session) => session.id === contextMenu.sessionId) ?? null
     : null
+
+  // Build the other consoles of this workspace during idle time, one at a
+  // time, so switching to them later is instant. Never blocks the UI.
+  useEffect(() => {
+    const queue = terminals.filter((session) => session.id !== activeTerminalId).slice(0, 2)
+    if (queue.length === 0) return
+    let cancelled = false
+    let handle: number | undefined
+    const schedule = (callback: () => void) => {
+      if (typeof window.requestIdleCallback === 'function') handle = window.requestIdleCallback(callback, { timeout: 3000 })
+      else handle = window.setTimeout(callback, 1000)
+    }
+    const next = () => {
+      if (cancelled) return
+      const session = queue.shift()
+      if (!session) return
+      prewarmConsole(session.id)
+      schedule(next)
+    }
+    schedule(next)
+    return () => {
+      cancelled = true
+      if (handle === undefined) return
+      if (typeof window.cancelIdleCallback === 'function') window.cancelIdleCallback(handle)
+      else window.clearTimeout(handle)
+    }
+  }, [workspace.id, consoleTabKey, activeTerminalId, terminals])
 
   function startRename(session: TerminalSession) {
     renameCancelledRef.current = false

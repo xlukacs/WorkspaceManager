@@ -7,7 +7,6 @@ export default defineConfig({
   resolve: {
     alias: {
       '@agent': resolve(__dirname, 'src/agent'),
-      '@main': resolve(__dirname, 'src/main'),
       '@renderer': resolve(__dirname, 'src/renderer/src'),
       '@shared': resolve(__dirname, 'src/shared')
     }

@@ -76,7 +76,9 @@ export function WorktreeCheckoutBar({ workspace }: WorktreeCheckoutBarProps) {
     if (!row || !measure) return
 
     const fit = () => {
-      const chips = Array.from(measure.querySelectorAll<HTMLElement>('[data-measure-chip]'))
+      // Only the chips that can possibly fit need measuring: a workspace with
+      // dozens of checkouts still fits a handful in the row.
+      const chips = Array.from(measure.querySelectorAll<HTMLElement>('[data-measure-chip]')).slice(0, 20)
       const overflow = measure.querySelector<HTMLElement>('[data-measure-overflow]')
       const gap = Number.parseFloat(getComputedStyle(row).columnGap) || 0
       const next = fitChipsInRow(
@@ -92,7 +94,9 @@ export function WorktreeCheckoutBar({ workspace }: WorktreeCheckoutBarProps) {
       )
     }
 
-    fit()
+    // Measure after the switch has painted: a synchronous layout read here
+    // delayed every workspace switch.
+    let frame = requestAnimationFrame(fit)
     let disposed = false
     // Chip widths change once the UI font finishes loading.
     void document.fonts?.ready.then(() => {
@@ -101,12 +105,14 @@ export function WorktreeCheckoutBar({ workspace }: WorktreeCheckoutBarProps) {
     if (typeof ResizeObserver === 'undefined') {
       return () => {
         disposed = true
+        cancelAnimationFrame(frame)
       }
     }
     const observer = new ResizeObserver(fit)
     observer.observe(row)
     return () => {
       disposed = true
+      cancelAnimationFrame(frame)
       observer.disconnect()
     }
   }, [prioritized])

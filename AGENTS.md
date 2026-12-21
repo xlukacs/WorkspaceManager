@@ -18,7 +18,7 @@ pnpm typecheck
 ## Run
 
 ```bash
-pnpm dev              # Electron app
+pnpm dev              # Tauri desktop app
 pnpm web              # browser UI preview
 pnpm wsm -- --help    # CLI (builds, then runs)
 pnpm mcp              # stdio MCP
@@ -27,8 +27,8 @@ pnpm mcp:http         # HTTP MCP on 127.0.0.1:3847
 
 ## Layout
 
-- `src/main` — Electron main process, store, PTY
-- `src/renderer` — React UI
+- `src-tauri` — Rust backend: window, store, PTY, IPC channels, CLI endpoint
+- `src/renderer` — React UI (the Tauri adapter is `src/renderer/src/tauri`)
 - `src/agent` — CLI and MCP
 - `src/shared` — types and pure helpers
 
