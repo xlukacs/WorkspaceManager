@@ -2436,6 +2436,10 @@ input[type='radio'] {
 
 .command-group {
   margin-top: 14px;
+  /* A big workspace has hundreds of commands; let the webview skip the
+     offscreen groups instead of laying them all out on every switch. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 220px;
 }
 
 .group-label {

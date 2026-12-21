@@ -55,6 +55,22 @@ pnpm build:linux         # desktop .deb + CLI .deb
 - Window bounds are restored and saved, a second instance focuses the first,
   and the store is flushed on exit.
 
+## Performance notes
+
+Workspace switches on a real profile (14 workspaces, 48 consoles, 3 MB store):
+
+| Change | Typical switch | Worst workspace (WebPanel: 41 projects, 459 commands, 24 worktrees) |
+| --- | --- | --- |
+| Before | ~834 ms | ~625 ms |
+| Debounced store writes | ~92 ms saved per click | |
+| Cached consoles (LRU, fed while hidden) | 273 ms | |
+| Consoles stay mounted (display toggle) | 119 ms | |
+| WebGL terminal renderer | | ~233 ms |
+| `content-visibility` for command groups | | ~165 ms |
+
+An ignored Rust benchmark records the backend numbers:
+`WSM_BENCH_STORE=<store copy> cargo test -- --ignored --nocapture bench_switch_channels`.
+
 ## Known parity gaps (follow-ups)
 
 - **Windows** - ConPTY and process-tree kill are compile-checked in CI and use

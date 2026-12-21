@@ -30,9 +30,9 @@ const searchOptions = {
 }
 
 async function attachGpuRenderer(terminal: Terminal): Promise<WebglAddon | undefined> {
-  // Linux Electron often loses WebGL contexts; stay on the DOM renderer there.
-  if (typeof navigator !== 'undefined' && /Linux/i.test(navigator.userAgent)) return undefined
-
+  // The GPU renderer paints large consoles far faster (WebPanel: ~625 -> ~233 ms
+  // per switch). It falls back to the DOM renderer if WebGL is unavailable or
+  // the context is lost.
   try {
     const { WebglAddon } = await import('@xterm/addon-webgl')
     const webglAddon = new WebglAddon()
