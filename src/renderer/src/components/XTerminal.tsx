@@ -69,6 +69,251 @@ function setXtermInputLocked(terminal: Terminal | null | undefined, locked: bool
   if (locked) terminal.blur()
 }
 
+/**
+ * One xterm per console, kept alive across workspace switches. Rebuilding a
+ * terminal and replaying up to 160k chars of scrollback took 0.6-3 s per
+ * switch; reusing it makes switching back instant and only appends output
+ * that arrived while the console was hidden.
+ */
+interface CachedConsole {
+  sessionId: string
+  element: HTMLDivElement
+  terminal: Terminal
+  fit: FitAddon
+  search: SearchAddon
+  renderer?: WebglAddon
+  sendSize: () => void
+  lastBuffer: string
+  lastUsed: number
+  disposables: Array<{ dispose: () => void }>
+  /** Output is written even while hidden, so returning needs no replay. */
+  receiveOutput: (chunk: string) => void
+  /** Catch up with the persisted buffer after missed events or a truncation. */
+  syncFromStore: (buffer: string) => void
+}
+
+/** One output listener feeds every cached console, hidden or not. */
+let cachedOutputSubscription: (() => void) | undefined
+
+function ensureCachedOutputFeed() {
+  if (cachedOutputSubscription || typeof window.workspaceApi === 'undefined') return
+  cachedOutputSubscription = window.workspaceApi.terminals.subscribeOutput((event) => {
+    for (const entry of consoleCache.values()) {
+      if (entry.sessionId === event.sessionId) entry.receiveOutput(event.chunk)
+    }
+  })
+}
+
+const consoleCache = new Map<string, CachedConsole>()
+const consoleCreations = new Map<string, Promise<CachedConsole>>()
+const MAX_CACHED_CONSOLES = 12
+
+function disposeConsole(entry: CachedConsole) {
+  for (const disposable of entry.disposables) disposable.dispose()
+  entry.renderer?.dispose()
+  entry.terminal.dispose()
+  entry.element.remove()
+}
+
+/** Same reconciliation the store-buffer effect uses, shared with reattach. */
+function syncConsoleBuffer(terminal: Terminal, previous: string, next: string): string {
+  const buffer = sanitizeTerminalBuffer(next)
+  if (buffer === previous) return previous
+  if (previous.startsWith(buffer)) return previous
+
+  if (buffer.startsWith(previous)) {
+    writeTerminal(terminal, buffer.slice(previous.length), false)
+    return buffer
+  }
+
+  const sync = diffTerminalBuffer(previous, buffer)
+  if (sync.mode === 'noop') return buffer
+  if (sync.mode === 'append') {
+    writeTerminal(terminal, sync.chunk, false)
+    return buffer
+  }
+
+  terminal.reset()
+  writeTerminal(terminal, sync.chunk, true)
+  return buffer
+}
+
+async function buildConsole(
+  sessionId: string,
+  copyText: (value: string, source: 'Console' | 'Selection') => Promise<void>,
+  onSearchResult: (event: ISearchResultChangeEvent) => void
+): Promise<CachedConsole> {
+  const [{ Terminal }, { FitAddon }, { SearchAddon }] = await Promise.all([
+    import('@xterm/xterm'),
+    import('@xterm/addon-fit'),
+    import('@xterm/addon-search')
+  ])
+
+  const terminal = new Terminal({
+    allowProposedApi: true,
+    cursorBlink: false,
+    convertEol: true,
+    scrollback: 4_000,
+    fontFamily: 'IBM Plex Mono, monospace',
+    fontSize: 12.5,
+    lineHeight: 1.35,
+    theme: {
+      // Matches --well in styles.css so the terminal sits flush in its frame.
+      background: '#121416',
+      foreground: '#dfe2e6',
+      cursor: '#dfe2e6',
+      cursorAccent: '#121416',
+      selectionBackground: 'rgba(122, 167, 224, 0.32)',
+      black: '#1b1e22',
+      red: '#e5646e',
+      green: '#4fbf86',
+      yellow: '#e3a63b',
+      blue: '#7aa7e0',
+      magenta: '#b294d9',
+      cyan: '#5fb8c4',
+      white: '#dfe2e6',
+      brightBlack: '#5b636d',
+      brightRed: '#f08a92',
+      brightGreen: '#7ad3a5',
+      brightYellow: '#efc06e',
+      brightBlue: '#a2c3ec',
+      brightMagenta: '#cbb3e8',
+      brightCyan: '#8ccfd8',
+      brightWhite: '#f5f6f7'
+    }
+  })
+  const fit = new FitAddon()
+  const search = new SearchAddon()
+  terminal.loadAddon(fit)
+  terminal.loadAddon(search)
+
+  const element = document.createElement('div')
+  element.className = 'terminal-instance'
+  element.style.width = '100%'
+  element.style.height = '100%'
+  terminal.open(element)
+
+  const disposables: CachedConsole['disposables'] = []
+  let renderer: WebglAddon | undefined
+  const gpu = await attachGpuRenderer(terminal)
+  if (gpu) {
+    renderer = gpu
+  }
+
+  // Tell the PTY its size so full-screen programs and line wrapping match the view.
+  let sentSize = ''
+  const sendSize = createDebounced(() => {
+    const size = `${terminal.cols}x${terminal.rows}`
+    if (size === sentSize) return
+    sentSize = size
+    void window.workspaceApi.terminals.resize(sessionId, terminal.cols, terminal.rows)
+  }, PTY_RESIZE_DEBOUNCE_MS)
+  disposables.push(terminal.onResize(() => sendSize()), { dispose: () => sendSize.cancel() })
+
+  const syncCursorBlink = () => {
+    terminal.options.cursorBlink = document.activeElement === terminal.textarea
+  }
+  const onTerminalFocus = () => {
+    if (suspendInputRefGlobal.current) {
+      setXtermInputLocked(terminal, true)
+      return
+    }
+    syncCursorBlink()
+  }
+  terminal.textarea?.addEventListener('focus', onTerminalFocus)
+  terminal.textarea?.addEventListener('blur', syncCursorBlink)
+  disposables.push({
+    dispose: () => {
+      terminal.textarea?.removeEventListener('focus', onTerminalFocus)
+      terminal.textarea?.removeEventListener('blur', syncCursorBlink)
+    }
+  })
+
+  terminal.write(sanitizeTerminalBuffer(useAppStore.getState().terminals.find((item) => item.id === sessionId)?.buffer ?? ''))
+  disposables.push(terminal.onData((data) => {
+    if (containsDomRendererLeak(data)) return
+    void window.workspaceApi.terminals.write(sessionId, data)
+  }))
+  terminal.attachCustomKeyEventHandler((event) => {
+    if (suspendInputRefGlobal.current || document.body.dataset.renamingConsole === 'true') return false
+    const active = document.activeElement
+    if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
+      if (!active.classList.contains('xterm-helper-textarea')) return false
+    }
+    if (event.type !== 'keydown') return true
+    if (isWorkspaceNavigationShortcut(event)) return false
+    const modifier = event.ctrlKey || event.metaKey
+    if (modifier && event.key.toLowerCase() === 'c' && terminal.hasSelection()) {
+      void copyText(terminal.getSelection(), 'Selection')
+      terminal.clearSelection()
+      return false
+    }
+    return true
+  })
+
+  disposables.push(search.onDidChangeResults(onSearchResult))
+  const onContextMenu = (event: MouseEvent) => {
+    if (!terminal.hasSelection()) return
+    event.preventDefault()
+    void copyText(terminal.getSelection(), 'Selection')
+    terminal.clearSelection()
+  }
+  element.addEventListener('contextmenu', onContextMenu)
+  disposables.push({ dispose: () => element.removeEventListener('contextmenu', onContextMenu) })
+
+  const entry: CachedConsole = {
+    sessionId,
+    element,
+    terminal,
+    fit,
+    search,
+    renderer,
+    sendSize,
+    lastBuffer: sanitizeTerminalBuffer(useAppStore.getState().terminals.find((item) => item.id === sessionId)?.buffer ?? ''),
+    lastUsed: Date.now(),
+    disposables,
+    receiveOutput(chunk: string) {
+      if (containsDomRendererLeak(chunk)) return
+      entry.lastBuffer = appendTerminalBuffer(entry.lastBuffer, chunk)
+      writeTerminal(entry.terminal, chunk, false)
+    },
+    syncFromStore(buffer: string) {
+      entry.lastBuffer = syncConsoleBuffer(entry.terminal, entry.lastBuffer, buffer)
+    }
+  }
+  return entry
+}
+
+/** The shared "is input suspended" flag, readable outside the component. */
+const suspendInputRefGlobal: { current: boolean } = { current: false }
+
+function createOrReuseConsole(
+  sessionId: string,
+  copyText: (value: string, source: 'Console' | 'Selection') => Promise<void>,
+  onSearchResult: (event: ISearchResultChangeEvent) => void
+): Promise<CachedConsole> {
+  const cached = consoleCache.get(sessionId)
+  if (cached) {
+    cached.lastUsed = Date.now()
+    return Promise.resolve(cached)
+  }
+  const pending = consoleCreations.get(sessionId)
+  if (pending) return pending
+  ensureCachedOutputFeed()
+  const creation = buildConsole(sessionId, copyText, onSearchResult).then((entry) => {
+    consoleCache.set(sessionId, entry)
+    while (consoleCache.size > MAX_CACHED_CONSOLES) {
+      const oldest = [...consoleCache.entries()].sort((left, right) => left[1].lastUsed - right[1].lastUsed)[0]
+      if (!oldest) break
+      consoleCache.delete(oldest[0])
+      disposeConsole(oldest[1])
+    }
+    return entry
+  }).finally(() => consoleCreations.delete(sessionId))
+  consoleCreations.set(sessionId, creation)
+  return creation
+}
+
 export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; suspendInput?: boolean }>(function XTerminal(
   { sessionId, suspendInput = false },
   ref
@@ -79,11 +324,12 @@ export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; s
   const terminalRef = useRef<Terminal | null>(null)
   const suspendInputRef = useRef(suspendInput)
   suspendInputRef.current = suspendInput
+  suspendInputRefGlobal.current = suspendInput
   const fitRef = useRef<FitAddon | null>(null)
   const searchRef = useRef<SearchAddon | null>(null)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const lastBufferRef = useRef('')
+  const activeEntryRef = useRef<CachedConsole | null>(null)
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchTerm, setSearchTerm] = useState('')
   const [searchResult, setSearchResult] = useState<ISearchResultChangeEvent>({ resultIndex: 0, resultCount: 0 })
@@ -156,130 +402,29 @@ export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; s
     if (!container) return
 
     let disposed = false
-    let cleanup: (() => void) | undefined
+    let entry: CachedConsole | null = null
+    let cleanupContainer: (() => void) | undefined
 
     void (async () => {
-      const [{ Terminal }, { FitAddon }, { SearchAddon }] = await Promise.all([
-        import('@xterm/xterm'),
-        import('@xterm/addon-fit'),
-        import('@xterm/addon-search')
-      ])
+      const created = await createOrReuseConsole(sessionId, copyText, setSearchResult)
       if (disposed) return
-
-      const terminal = new Terminal({
-        allowProposedApi: true,
-        cursorBlink: false,
-        convertEol: true,
-        scrollback: 4_000,
-        fontFamily: 'IBM Plex Mono, monospace',
-        fontSize: 12.5,
-        lineHeight: 1.35,
-        theme: {
-          // Matches --well in styles.css so the terminal sits flush in its frame.
-          background: '#121416',
-          foreground: '#dfe2e6',
-          cursor: '#dfe2e6',
-          cursorAccent: '#121416',
-          selectionBackground: 'rgba(122, 167, 224, 0.32)',
-          black: '#1b1e22',
-          red: '#e5646e',
-          green: '#4fbf86',
-          yellow: '#e3a63b',
-          blue: '#7aa7e0',
-          magenta: '#b294d9',
-          cyan: '#5fb8c4',
-          white: '#dfe2e6',
-          brightBlack: '#5b636d',
-          brightRed: '#f08a92',
-          brightGreen: '#7ad3a5',
-          brightYellow: '#efc06e',
-          brightBlue: '#a2c3ec',
-          brightMagenta: '#cbb3e8',
-          brightCyan: '#8ccfd8',
-          brightWhite: '#f5f6f7'
-        }
-      })
-      const fitAddon = new FitAddon()
-      const searchAddon = new SearchAddon()
-      terminal.loadAddon(fitAddon)
-      terminal.loadAddon(searchAddon)
-
-      terminal.open(container)
-      let rendererAddon: WebglAddon | undefined
-      void attachGpuRenderer(terminal).then((addon) => {
-        if (disposed) addon?.dispose()
-        else rendererAddon = addon
-      })
-
-      // Tell the PTY its size so full-screen programs and line wrapping match the view.
-      let sentSize = ''
-      const sendSize = createDebounced(() => {
-        const size = `${terminal.cols}x${terminal.rows}`
-        if (size === sentSize) return
-        sentSize = size
-        void window.workspaceApi.terminals.resize(sessionId, terminal.cols, terminal.rows)
-      }, PTY_RESIZE_DEBOUNCE_MS)
-      const resizeDisposable = terminal.onResize(() => sendSize())
+      entry = created
+      entry.lastUsed = Date.now()
+      activeEntryRef.current = entry
+      container.append(entry.element)
+      terminalRef.current = entry.terminal
+      fitRef.current = entry.fit
+      searchRef.current = entry.search
+      // Catch up on anything the hidden feed missed.
+      entry.syncFromStore(useAppStore.getState().terminals.find((item) => item.id === sessionId)?.buffer ?? '')
+      setXtermInputLocked(entry.terminal, suspendInputRef.current)
 
       let openFrame = requestAnimationFrame(() => {
         openFrame = 0
-        if (!fitXtermSafely(fitAddon, terminal)) return
-        terminal.scrollToBottom()
-        sendSize()
+        if (!fitXtermSafely(entry!.fit, entry!.terminal)) return
+        entry!.terminal.scrollToBottom()
+        entry!.sendSize()
       })
-
-      const syncCursorBlink = () => {
-        terminal.options.cursorBlink = document.activeElement === terminal.textarea
-      }
-      const onTerminalFocus = () => {
-        if (suspendInputRef.current) {
-          setXtermInputLocked(terminal, true)
-          return
-        }
-        syncCursorBlink()
-      }
-      terminal.textarea?.addEventListener('focus', onTerminalFocus)
-      terminal.textarea?.addEventListener('blur', syncCursorBlink)
-      setXtermInputLocked(terminal, suspendInputRef.current)
-
-      const initialBuffer = sanitizeTerminalBuffer(
-        useAppStore.getState().terminals.find((item) => item.id === sessionId)?.buffer ?? ''
-      )
-      terminal.write(initialBuffer)
-      terminal.onData((data) => {
-        if (containsDomRendererLeak(data)) return
-        window.workspaceApi.terminals.write(sessionId, data)
-      })
-      terminal.attachCustomKeyEventHandler((event) => {
-        if (suspendInputRef.current || document.body.dataset.renamingConsole === 'true') return false
-        const active = document.activeElement
-        if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
-          if (!active.classList.contains('xterm-helper-textarea')) return false
-        }
-        if (event.type !== 'keydown') return true
-        if (isWorkspaceNavigationShortcut(event)) return false
-        const modifier = event.ctrlKey || event.metaKey
-        if (modifier && event.key.toLowerCase() === 'c' && terminal.hasSelection()) {
-          void copyText(terminal.getSelection(), 'Selection')
-          terminal.clearSelection()
-          return false
-        }
-        return true
-      })
-
-      terminalRef.current = terminal
-      fitRef.current = fitAddon
-      searchRef.current = searchAddon
-      lastBufferRef.current = initialBuffer
-
-      const searchResultDisposable = searchAddon.onDidChangeResults(setSearchResult)
-      const onContextMenu = (event: MouseEvent) => {
-        if (!terminal.hasSelection()) return
-        event.preventDefault()
-        void copyText(terminal.getSelection(), 'Selection')
-        terminal.clearSelection()
-      }
-      container.addEventListener('contextmenu', onContextMenu)
 
       let lastWidth = 0
       let lastHeight = 0
@@ -288,44 +433,43 @@ export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; s
       let fitFrame = 0
       const resizeObserver = new ResizeObserver((entries) => {
         const rect = entries[0]?.contentRect
-        if (!rect) return
+        if (!rect || !entry) return
         pendingWidth = Math.round(rect.width)
         pendingHeight = Math.round(rect.height)
         if (fitFrame !== 0) return
         fitFrame = requestAnimationFrame(() => {
           fitFrame = 0
+          if (!entry) return
           if (pendingWidth === lastWidth && pendingHeight === lastHeight) return
-          if (!fitXtermSafely(fitAddon, terminal)) return
+          if (!fitXtermSafely(entry.fit, entry.terminal)) return
           lastWidth = pendingWidth
           lastHeight = pendingHeight
-          const buffer = terminal.buffer.active
-          const atBottom = buffer.viewportY >= buffer.baseY
-          if (atBottom) terminal.scrollToBottom()
+          const buffer = entry.terminal.buffer.active
+          if (buffer.viewportY >= buffer.baseY) entry.terminal.scrollToBottom()
         })
       })
       resizeObserver.observe(container)
 
-      cleanup = () => {
+      cleanupContainer = () => {
         resizeObserver.disconnect()
         if (openFrame !== 0) cancelAnimationFrame(openFrame)
         if (fitFrame !== 0) cancelAnimationFrame(fitFrame)
-        sendSize.cancel()
-        resizeDisposable.dispose()
-        terminal.textarea?.removeEventListener('focus', onTerminalFocus)
-        terminal.textarea?.removeEventListener('blur', syncCursorBlink)
-        container.removeEventListener('contextmenu', onContextMenu)
-        searchResultDisposable.dispose()
-        rendererAddon?.dispose()
-        terminal.dispose()
-        terminalRef.current = null
-        fitRef.current = null
-        searchRef.current = null
       }
     })()
 
     return () => {
       disposed = true
-      cleanup?.()
+      cleanupContainer?.()
+      if (entry) {
+        entry.lastUsed = Date.now()
+        entry.element.remove()
+        if (activeEntryRef.current === entry) activeEntryRef.current = null
+        if (terminalRef.current === entry.terminal) {
+          terminalRef.current = null
+          fitRef.current = null
+          searchRef.current = null
+        }
+      }
     }
   }, [copyText, sessionId])
 
@@ -349,19 +493,6 @@ export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; s
   useLayoutEffect(() => {
     setXtermInputLocked(terminalRef.current, suspendInput)
   }, [suspendInput])
-
-  useEffect(() => {
-    if (typeof window.workspaceApi === 'undefined') return
-
-    return window.workspaceApi.terminals.subscribeOutput((event) => {
-      if (event.sessionId !== sessionId) return
-      if (containsDomRendererLeak(event.chunk)) return
-      const terminal = terminalRef.current
-      if (!terminal) return
-      lastBufferRef.current = appendTerminalBuffer(lastBufferRef.current, event.chunk)
-      writeTerminal(terminal, event.chunk, false)
-    })
-  }, [sessionId])
 
   useEffect(() => {
     const onFindShortcut = (event: KeyboardEvent) => {
@@ -393,29 +524,7 @@ export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; s
   }, [searchTerm])
 
   useEffect(() => {
-    const terminal = terminalRef.current
-    if (!terminal) return
-
-    const buffer = sanitizeTerminalBuffer(sessionBuffer)
-    if (buffer === lastBufferRef.current) return
-    if (lastBufferRef.current.startsWith(buffer)) return
-
-    if (buffer.startsWith(lastBufferRef.current)) {
-      writeTerminal(terminal, buffer.slice(lastBufferRef.current.length), false)
-      lastBufferRef.current = buffer
-      return
-    }
-
-    const sync = diffTerminalBuffer(lastBufferRef.current, buffer)
-    lastBufferRef.current = buffer
-    if (sync.mode === 'noop') return
-    if (sync.mode === 'append') {
-      writeTerminal(terminal, sync.chunk, false)
-      return
-    }
-
-    terminal.reset()
-    writeTerminal(terminal, sync.chunk, true)
+    activeEntryRef.current?.syncFromStore(sessionBuffer)
   }, [sessionBuffer])
 
   useEffect(() => {
