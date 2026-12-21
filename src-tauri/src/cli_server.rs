@@ -120,53 +120,65 @@ impl Lease {
 
 pub struct LeaseManager {
     leases: Mutex<Vec<Lease>>,
+    /// Scopes with a CLI operation in flight. A queued lease cannot start here.
+    operations: Mutex<std::collections::HashSet<String>>,
     counter: AtomicU64,
 }
 
 impl LeaseManager {
     fn new() -> Self {
-        LeaseManager { leases: Mutex::new(Vec::new()), counter: AtomicU64::new(0) }
+        LeaseManager {
+            leases: Mutex::new(Vec::new()),
+            operations: Mutex::new(std::collections::HashSet::new()),
+            counter: AtomicU64::new(0),
+        }
     }
 
     fn conflicts(left: &Lease, right: &Lease) -> bool {
         left.scope == right.scope || left.workspace_ids.iter().any(|id| right.workspace_ids.contains(id))
     }
 
+    /// FIFO position within the lease's own scope (1-based), like workspaceLeases.ts.
     fn position(leases: &[Lease], target: &Lease) -> usize {
+        if target.state != "queued" {
+            return 0;
+        }
         leases
             .iter()
-            .filter(|lease| lease.state == "queued" && lease.requested_at <= target.requested_at)
+            .filter(|lease| lease.state == "queued" && lease.scope == target.scope && lease.requested_at <= target.requested_at)
             .count()
     }
 
-    /// Expire finished leases, stop their environment and start the next queued
-    /// lease for each freed scope.
+    /// Expire finished leases, stop their environment, then admit the next
+    /// queued lease for every free scope.
     fn refresh(&self, backend: &ipc::Backend) {
-        let now = now_ms();
+        let expired: Vec<Vec<String>> = {
+            let mut leases = self.leases.lock().unwrap();
+            let now = now_ms();
+            let mut expired = Vec::new();
+            for lease in leases.iter_mut() {
+                if lease.state == "started" && lease.expires_at.map(|expires| expires <= now).unwrap_or(false) {
+                    lease.state = "expired";
+                    expired.push(lease.workspace_ids.clone());
+                }
+            }
+            expired
+        };
+        for workspace_ids in expired {
+            for workspace in workspace_ids {
+                ipc::stop_workspace(backend, &workspace);
+            }
+        }
+
+        let operations = self.operations.lock().unwrap().clone();
         let mut leases = self.leases.lock().unwrap();
-        let expired: Vec<Lease> = leases
-            .iter()
-            .filter(|lease| lease.state == "started" && lease.expires_at.map(|expires| expires <= now).unwrap_or(false))
-            .cloned()
-            .collect();
-        for lease in &expired {
-            if let Some(entry) = leases.iter_mut().find(|entry| entry.id == lease.id) {
-                entry.state = "expired";
-            }
-            for workspace in &lease.workspace_ids {
-                let _ = ipc::pause_workspace(backend, workspace);
-            }
-        }
-        for lease in &expired {
-            if let Some(entry) = leases.iter_mut().find(|entry| entry.id == lease.id) {
-                entry.state = "expired";
-            }
-        }
-        // Start queued leases whose scope is free, oldest first.
+        let now = now_ms();
         let queued: Vec<Lease> = leases.iter().filter(|lease| lease.state == "queued").cloned().collect();
         for candidate in queued {
-            let blocked = leases.iter().any(|lease| lease.state == "started" && Self::conflicts(lease, &candidate));
-            if blocked {
+            if operations.contains(&candidate.scope) {
+                continue;
+            }
+            if leases.iter().any(|lease| lease.state == "started" && Self::conflicts(lease, &candidate)) {
                 continue;
             }
             if let Some(entry) = leases.iter_mut().find(|entry| entry.id == candidate.id) {
@@ -182,50 +194,55 @@ impl LeaseManager {
         let mut leases = self.leases.lock().unwrap();
         let id = format!("lease-{}-{}", now_ms(), self.counter.fetch_add(1, Ordering::Relaxed));
         let mut lease = Lease {
-            id, scope, workspace_ids, label, state: "queued", lease_ms,
+            id, scope, workspace_ids, label, state: "queued", lease_ms: lease_ms.clamp(1, MAX_LEASE_MS),
             requested_at: now_ms(), started_at: None, expires_at: None,
         };
-        let blocked = leases.iter().any(|entry| entry.state == "started" && LeaseManager::conflicts(entry, &lease));
+        let blocked = leases.iter().any(|entry| entry.state == "started" && Self::conflicts(entry, &lease))
+            || self.operations.lock().unwrap().contains(&lease.scope);
         if !blocked {
             lease.state = "started";
             lease.started_at = Some(now_ms());
-            lease.expires_at = Some(now_ms() + lease_ms);
+            lease.expires_at = Some(now_ms() + lease.lease_ms);
         }
-        let position = LeaseManager::position(&leases, &lease);
-        let result = lease.to_json(position);
-        leases.push(lease);
-        result
+        let position = {
+            leases.push(lease);
+            let entry = leases.last().unwrap();
+            Self::position(&leases, entry)
+        };
+        let entry = leases.last().unwrap();
+        entry.to_json(position)
     }
 
     fn status(&self, backend: &ipc::Backend, id: &str) -> Result<Value, String> {
         self.refresh(backend);
         let leases = self.leases.lock().unwrap();
-        let lease = leases.iter().find(|lease| lease.id == id).ok_or("Unknown lease.")?;
-        Ok(lease.to_json(LeaseManager::position(&leases, lease)))
+        let lease = leases.iter().find(|lease| lease.id == id).ok_or("Unknown lease. Acquire a new lease after an app restart.")?;
+        Ok(lease.to_json(Self::position(&leases, lease)))
     }
 
     fn renew(&self, backend: &ipc::Backend, id: &str, lease_ms: Option<u64>) -> Result<Value, String> {
         self.refresh(backend);
         let mut leases = self.leases.lock().unwrap();
-        let position = {
-            let lease = leases.iter().find(|lease| lease.id == id).ok_or("Unknown lease.")?;
-            LeaseManager::position(&leases, lease)
-        };
-        let lease = leases.iter_mut().find(|lease| lease.id == id).ok_or("Unknown lease.")?;
-        if lease.state != "started" {
-            return Err(format!("Lease is {}.", lease.state));
+        let now = now_ms();
+        {
+            let lease = leases.iter_mut().find(|lease| lease.id == id).ok_or("Unknown lease. Acquire a new lease after an app restart.")?;
+            if lease.state != "started" {
+                return Err(format!("Cannot renew a {} lease.", lease.state));
+            }
+            if let Some(lease_ms) = lease_ms {
+                lease.lease_ms = lease_ms.clamp(1, MAX_LEASE_MS);
+            }
+            // Renewal never moves the hard deadline beyond ten minutes from admission.
+            lease.expires_at = Some((now + lease.lease_ms).min(lease.started_at.unwrap_or(now) + MAX_LEASE_MS));
         }
-        if let Some(lease_ms) = lease_ms {
-            lease.lease_ms = lease_ms.clamp(1, MAX_LEASE_MS);
-        }
-        lease.expires_at = Some(now_ms() + lease.lease_ms);
-        Ok(lease.to_json(position))
+        let lease = leases.iter().find(|lease| lease.id == id).ok_or("Unknown lease.")?;
+        Ok(lease.to_json(Self::position(&leases, lease)))
     }
 
     fn release(&self, backend: &ipc::Backend, id: &str) -> Result<Value, String> {
         {
             let mut leases = self.leases.lock().unwrap();
-            let lease = leases.iter_mut().find(|lease| lease.id == id).ok_or("Unknown lease.")?;
+            let lease = leases.iter_mut().find(|lease| lease.id == id).ok_or("Unknown lease. Acquire a new lease after an app restart.")?;
             if lease.state == "queued" || lease.state == "started" {
                 lease.state = "released";
             }
@@ -234,6 +251,44 @@ impl LeaseManager {
         let leases = self.leases.lock().unwrap();
         let lease = leases.iter().find(|lease| lease.id == id).ok_or("Unknown lease.")?;
         Ok(lease.to_json(0))
+    }
+
+    /// Run `action` while owning every target scope: no other lease or CLI
+    /// operation may touch them meanwhile (workspaceLeases.control).
+    fn control<T>(&self, backend: &ipc::Backend, scopes: &[String], id: Option<&str>, action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        self.refresh(backend);
+        let scopes: Vec<String> = scopes.iter().cloned().collect::<std::collections::HashSet<_>>().into_iter().collect();
+        {
+            let leases = self.leases.lock().unwrap();
+            if let Some(id) = id {
+                let lease = leases.iter().find(|lease| lease.id == id).ok_or("Unknown lease. Acquire a new lease after an app restart.")?;
+                if lease.state != "started" || scopes.is_empty() || scopes.iter().any(|scope| scope != &lease.scope) {
+                    return Err("Lease is inactive or does not own every target. Use a workspace/group-scoped command.".into());
+                }
+            }
+            let mut operations = self.operations.lock().unwrap();
+            for scope in &scopes {
+                let head = leases.iter().filter(|lease| &lease.scope == scope && (lease.state == "started" || lease.state == "queued")).min_by_key(|lease| lease.requested_at);
+                if let Some(head) = head {
+                    if head.state != "started" || Some(head.id.as_str()) != id {
+                        return Err("Environment is locked or queued. Use acquire --wait, then pass --lease <id>.".into());
+                    }
+                }
+                if operations.contains(scope) {
+                    return Err("Another CLI operation controls this environment. Retry when it completes.".into());
+                }
+                operations.insert(scope.clone());
+            }
+        }
+        let result = action();
+        {
+            let mut operations = self.operations.lock().unwrap();
+            for scope in &scopes {
+                operations.remove(scope);
+            }
+        }
+        self.refresh(backend);
+        result
     }
 }
 
@@ -291,6 +346,14 @@ fn scope_of(workspace: &Value) -> String {
         Some(group) => format!("group:{group}"),
         None => format!("workspace:{}", workspace.get("id").and_then(Value::as_str).unwrap_or_default()),
     }
+}
+
+fn scopes_for(store: &Store, workspace_ids: &[String]) -> Vec<String> {
+    workspace_ids
+        .iter()
+        .filter_map(|id| store.array("workspaces").into_iter().find(|workspace| workspace.get("id").and_then(Value::as_str) == Some(id.as_str())))
+        .map(|workspace| scope_of(&workspace))
+        .collect()
 }
 
 fn selected_workspace_ids(store: &Store, request: &Value) -> Result<Vec<String>, String> {
@@ -487,7 +550,9 @@ fn dispatch(app: &AppHandle, backend: &ipc::Backend, leases: &LeaseManager, requ
             } else {
                 let query = request.get("command").and_then(Value::as_str).ok_or("A stored command is required.")?;
                 let workspace = find_workspace(&backend.store, request.get("workspace").and_then(Value::as_str).unwrap_or_default())?;
-                let session = run_stored(app, backend, &workspace, query, request.get("worktree").and_then(Value::as_str))?;
+                let scopes = vec![scope_of(&workspace)];
+                let session = leases.control(backend, &scopes, request.get("leaseId").and_then(Value::as_str),
+                    || run_stored(app, backend, &workspace, query, request.get("worktree").and_then(Value::as_str)))?;
                 select_workspace(&backend.store, &workspace);
                 json!({ "sessionId": session.get("id") })
             };
@@ -497,7 +562,9 @@ fn dispatch(app: &AppHandle, backend: &ipc::Backend, leases: &LeaseManager, requ
         "run" => {
             let query = request.get("command").and_then(Value::as_str).ok_or("A stored command is required.")?;
             let workspace = find_workspace(&backend.store, request.get("workspace").and_then(Value::as_str).unwrap_or_default())?;
-            run_stored(app, backend, &workspace, query, request.get("worktree").and_then(Value::as_str))
+            let scopes = vec![scope_of(&workspace)];
+            leases.control(backend, &scopes, request.get("leaseId").and_then(Value::as_str),
+                || run_stored(app, backend, &workspace, query, request.get("worktree").and_then(Value::as_str)))
         }
         "stop" => {
             if let Some(session_id) = request.get("sessionId").and_then(Value::as_str) {
@@ -507,23 +574,31 @@ fn dispatch(app: &AppHandle, backend: &ipc::Backend, leases: &LeaseManager, requ
                 return Ok(json!({ "stopped": true }));
             }
             let ids = selected_workspace_ids(&backend.store, request)?;
-            for id in ids {
-                ipc::pause_workspace(backend, &id);
-            }
+            let scopes = scopes_for(&backend.store, &ids);
+            leases.control(backend, &scopes, request.get("leaseId").and_then(Value::as_str), || {
+                for id in &ids {
+                    ipc::pause_workspace(backend, id);
+                }
+                Ok(json!({ "stopped": true }))
+            })?;
             changed(None);
             Ok(json!({ "stopped": true }))
         }
         "pause" | "resume" => {
             let ids = selected_workspace_ids(&backend.store, request)?;
-            let mut sessions = Vec::new();
-            for id in ids {
-                if action == "pause" {
-                    sessions.extend(ipc::pause_workspace(backend, &id));
-                } else {
-                    let result = ipc::resume_workspace(app, backend, &id)?;
-                    sessions.extend(result.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default());
+            let scopes = scopes_for(&backend.store, &ids);
+            let sessions = leases.control(backend, &scopes, request.get("leaseId").and_then(Value::as_str), || {
+                let mut sessions = Vec::new();
+                for id in &ids {
+                    if action == "pause" {
+                        sessions.extend(ipc::pause_workspace(backend, id));
+                    } else {
+                        let result = ipc::resume_workspace(app, backend, id)?;
+                        sessions.extend(result.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default());
+                    }
                 }
-            }
+                Ok(sessions)
+            })?;
             changed(None);
             Ok(json!(sessions))
         }

@@ -186,6 +186,8 @@ fn normalize_worktree(mut tree: Value) -> Value {
         object.entry("isBare".to_string()).or_insert(json!(false));
         object.entry("isMissing".to_string()).or_insert(json!(false));
         object.entry("isDirty".to_string()).or_insert(json!(false));
+        object.entry("lastActivityAt".to_string()).or_insert(Value::Null);
+        object.entry("lastActivityRelative".to_string()).or_insert(Value::Null);
     }
     tree
 }
@@ -214,6 +216,7 @@ pub fn normalize_workspace(mut workspace: Value) -> Value {
 }
 
 fn normalize_terminal(mut terminal: Value) -> Value {
+    use crate::buffer::sanitize_terminal_buffer;
     if let Some(object) = terminal.as_object_mut() {
         object.entry("projectId".to_string()).or_insert(Value::Null);
         object.entry("pinned".to_string()).or_insert(json!(false));
@@ -221,6 +224,9 @@ fn normalize_terminal(mut terminal: Value) -> Value {
         object.entry("pythonEnvironment".to_string()).or_insert(Value::Null);
         object.entry("worktreePath".to_string()).or_insert(Value::Null);
         object.entry("buffer".to_string()).or_insert(json!(""));
+    }
+    if let Some(buffer) = terminal.get("buffer").and_then(Value::as_str).map(str::to_string) {
+        terminal["buffer"] = json!(sanitize_terminal_buffer(buffer));
     }
     terminal
 }
@@ -245,9 +251,34 @@ fn decode_state(raw: Value) -> Result<Value, String> {
             rename_key(object, "collections", "groups");
             rename_key(object, "projects", "workspaces");
         }
+        let mut groups = state.get("groups").and_then(Value::as_array).cloned().unwrap_or_default();
+        groups.sort_by_key(|group| group.get("order").and_then(Value::as_i64).unwrap_or(0));
+        let groups: Vec<Value> = groups.into_iter().map(|mut group| {
+            group["color"] = Value::Null;
+            group
+        }).collect();
         let workspaces = state.get("workspaces").and_then(Value::as_array).cloned().unwrap_or_default();
-        let migrated: Vec<Value> = workspaces.into_iter().map(legacy_workspace).collect();
+        let mut notes: Vec<String> = Vec::new();
+        let migrated: Vec<Value> = workspaces.into_iter().map(|workspace| {
+            let member_ids: Vec<String> = workspace.get("groupIds").or_else(|| workspace.get("collectionIds")).and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+            let memberships: Vec<&Value> = groups.iter().filter(|group| group.get("id").and_then(Value::as_str).map(|id| member_ids.iter().any(|member| member == id)).unwrap_or(false)).collect();
+            let kept = memberships.first().copied();
+            let name = workspace.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+            if let Some(kept) = kept {
+                for dropped in memberships.iter().skip(1) {
+                    notes.push(format!(
+                        "{name} was also in '{}'; kept '{}'",
+                        dropped.get("name").and_then(Value::as_str).unwrap_or_default(),
+                        kept.get("name").and_then(Value::as_str).unwrap_or_default()
+                    ));
+                }
+            }
+            workspace_from_legacy(workspace, kept.and_then(|group| group.get("id")).cloned())
+        }).collect();
+        state["groups"] = json!(groups);
         state["workspaces"] = json!(migrated);
+        state["migrationNotes"] = json!(notes);
+        state["ui"] = default_ui();
         let terminals = state.get("terminals").and_then(Value::as_array).cloned().unwrap_or_default();
         state["terminals"] = json!(terminals.into_iter().map(|mut terminal| {
             if let Some(object) = terminal.as_object_mut() {
@@ -270,56 +301,97 @@ fn decode_state(raw: Value) -> Result<Value, String> {
     }))
 }
 
-fn legacy_workspace(mut workspace: Value) -> Value {
+fn relative_environment_path(root_path: &str, target_path: &str) -> Value {
+    let root = root_path.replace('\\', "/");
+    let root = root.trim_end_matches('/').to_lowercase();
+    let target = target_path.replace('\\', "/");
+    if target.to_lowercase().starts_with(&format!("{root}/")) {
+        return json!(target[root.len() + 1..]);
+    }
+    // An environment outside the workspace cannot be reused in other checkouts.
+    Value::Null
+}
+
+/// workspaceFromLegacy + normalizeLegacyWorkspaceRecord: the v11 workspace
+/// becomes a v14 record with a root project and one project per package.
+fn workspace_from_legacy(mut workspace: Value, group_id: Option<Value>) -> Value {
+    if let Some(object) = workspace.as_object_mut() {
+        object.entry("nameOverride".to_string()).or_insert(Value::Null);
+        object.entry("order".to_string()).or_insert(json!(0));
+        object.entry("docker".to_string()).or_insert(Value::Null);
+        object.entry("pythonEnvironment".to_string()).or_insert(Value::Null);
+        object.entry("commandChains".to_string()).or_insert(json!({}));
+        object.entry("runActions".to_string()).or_insert(json!([]));
+        object.entry("defaultRunActionId".to_string()).or_insert(Value::Null);
+        object.entry("gitWorktreesRoot".to_string()).or_insert(Value::Null);
+        if !object.contains_key("pinnedEndpoints") {
+            let ports = object.get("pinnedPorts").and_then(Value::as_array).cloned().unwrap_or_default();
+            let mut seen = std::collections::HashSet::new();
+            let endpoints: Vec<Value> = ports
+                .into_iter()
+                .filter_map(|port| port.as_u64())
+                .filter(|port| *port > 0 && *port <= 65_535)
+                .filter(|port| seen.insert(*port))
+                .map(|port| json!({ "url": format!("http://localhost:{port}"), "label": format!("localhost:{port}") }))
+                .collect();
+            object.insert("pinnedEndpoints".to_string(), json!(endpoints));
+        }
+        let worktrees = object.get("gitWorktrees").and_then(Value::as_array).cloned().unwrap_or_default();
+        object.insert("gitWorktrees".to_string(), json!(worktrees.into_iter().map(normalize_worktree).collect::<Vec<_>>()));
+        object.remove("pinnedPorts");
+    }
+
     let root_path = workspace.get("rootPath").and_then(Value::as_str).unwrap_or_default().to_string();
     let name = workspace.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-    let group_id = workspace
-        .get("groupIds")
-        .and_then(Value::as_array)
-        .and_then(|ids| ids.first())
-        .cloned()
-        .unwrap_or(Value::Null);
-    let projects_exist = workspace.get("projects").map(Value::is_array).unwrap_or(false);
-    let projects = if projects_exist {
-        None
+    let package_manager = workspace.get("packageManager").and_then(Value::as_str).unwrap_or("unknown").to_string();
+    let scripts = workspace.get("rootScripts").cloned().unwrap_or(json!({}));
+    let packages = workspace.get("workspacePackages").and_then(Value::as_array).cloned().unwrap_or_default();
+    let docker = workspace.get("docker").cloned().unwrap_or(Value::Null);
+    let python = workspace.get("pythonEnvironment").cloned().unwrap_or(Value::Null);
+    let node = package_manager != "unknown" || scripts.as_object().map(|object| !object.is_empty()).unwrap_or(false) || !packages.is_empty();
+    let effective_manager = if package_manager == "unknown" { "npm" } else { package_manager.as_str() };
+    let mut capabilities: Vec<&str> = Vec::new();
+    if node { capabilities.push("node"); }
+    if !python.is_null() { capabilities.push("python"); }
+    if !docker.is_null() { capabilities.push("docker"); }
+    let python_project = if python.is_null() {
+        Value::Null
     } else {
-        let package_manager = workspace.get("packageManager").and_then(Value::as_str).unwrap_or("unknown").to_string();
-        let scripts = workspace.get("rootScripts").cloned().unwrap_or(json!({}));
-        let node = package_manager != "unknown" || scripts.as_object().map(|object| !object.is_empty()).unwrap_or(false);
-        let docker = workspace.get("docker").cloned().unwrap_or(Value::Null);
-        let python = workspace.get("pythonEnvironment").cloned().unwrap_or(Value::Null);
-        let mut capabilities: Vec<&str> = Vec::new();
-        if node { capabilities.push("node"); }
-        if !python.is_null() { capabilities.push("python"); }
-        if !docker.is_null() { capabilities.push("docker"); }
-        let python_project = if python.is_null() {
-            Value::Null
-        } else {
-            json!({ "venvRelativePath": python.get("rootPath"), "installSource": Value::Null })
-        };
-        Some(json!([{
-            "id": "root",
-            "name": name,
-            "relativePath": "",
-            "source": "root",
-            "capabilities": capabilities,
-            "packageManager": if node { if package_manager == "unknown" { "npm" } else { package_manager.as_str() } } else { "" },
-            "scripts": scripts,
-            "docker": docker,
-            "python": python_project
-        }]))
+        json!({ "venvRelativePath": relative_environment_path(&root_path, python.get("rootPath").and_then(Value::as_str).unwrap_or_default()), "installSource": Value::Null })
     };
+    let mut projects = vec![json!({
+        "id": "root",
+        "name": name,
+        "relativePath": "",
+        "source": "root",
+        "capabilities": capabilities,
+        "packageManager": if node { json!(effective_manager) } else { Value::Null },
+        "scripts": scripts,
+        "docker": docker,
+        "python": python_project
+    })];
+    for package in packages {
+        let relative = package.get("relativePath").and_then(Value::as_str).unwrap_or_default().replace('\\', "/");
+        projects.push(json!({
+            "id": package.get("id").cloned().unwrap_or(Value::Null),
+            "name": package.get("name").cloned().unwrap_or(Value::Null),
+            "relativePath": if relative == "." { String::new() } else { relative },
+            "source": "declared",
+            "capabilities": ["node"],
+            "packageManager": effective_manager,
+            "scripts": package.get("scripts").cloned().unwrap_or(json!({})),
+            "docker": Value::Null,
+            "python": Value::Null
+        }));
+    }
+
     if let Some(object) = workspace.as_object_mut() {
-        if let Some(group_ids) = object.remove("groupIds") {
-            object.insert("groupId".into(), group_ids.as_array().and_then(|ids| ids.first()).cloned().unwrap_or(Value::Null));
-        } else {
-            object.insert("groupId".into(), group_id);
+        for key in ["groupIds", "collectionIds", "packageManager", "isMonorepo", "rootScripts", "workspacePackages", "docker", "pythonEnvironment"] {
+            object.remove(key);
         }
-        if let Some(projects) = projects {
-            object.insert("projects".into(), projects);
-        }
-        object.insert("lastScanAt".into(), json!(0));
-        object.entry("rootPath".to_string()).or_insert(json!(root_path));
+        object.insert("groupId".to_string(), group_id.unwrap_or(Value::Null));
+        object.insert("openTarget".to_string(), Value::Null);
+        object.insert("projects".to_string(), json!(projects));
     }
     workspace
 }
@@ -402,6 +474,92 @@ impl Store {
 
     pub fn array(&self, key: &str) -> Vec<Value> {
         self.get(key).as_array().cloned().unwrap_or_default()
+    }
+
+    /// Settings with the preferred shell checked against what this machine has.
+    pub fn get_settings(&self) -> Value {
+        let mut settings = normalize_settings(Some(&self.get("settings")));
+        if !cfg!(target_os = "windows") && settings.get("preferredShell").and_then(Value::as_str) == Some("powershell") {
+            let has_pwsh = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).any(|entry| entry.join("pwsh").exists())).unwrap_or(false);
+            if !has_pwsh {
+                settings["preferredShell"] = json!("bash");
+            }
+        }
+        settings
+    }
+
+    pub fn update_settings(&self, patch: &Value) -> Result<Value, String> {
+        let mut merged = self.get_settings();
+        if let (Some(merged), Some(patch)) = (merged.as_object_mut(), patch.as_object()) {
+            for (key, value) in patch {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+        if let Some(certificate) = patch.get("nodeCaCertificate").and_then(Value::as_str).filter(|value| !value.trim().is_empty()) {
+            let path = Path::new(certificate);
+            if !path.exists() || !path.is_file() {
+                return Err("Choose an existing CA certificate file.".to_string());
+            }
+        }
+        let normalized = normalize_settings(Some(&merged));
+        self.set("settings", normalized);
+        Ok(self.get_settings())
+    }
+
+    /// UiState restored against the current groups and workspaces, like
+    /// normalizeUiState in src/shared/navigation.ts.
+    pub fn get_ui_state(&self) -> Value {
+        let groups = self.array("groups");
+        let workspaces = self.array("workspaces");
+        let group_ids: Vec<String> = groups.iter().filter_map(|group| group.get("id").and_then(Value::as_str).map(str::to_string)).collect();
+        let mut ui = normalize_ui(Some(&self.get("ui")));
+        let selected = ui.get("selectedWorkspaceId").and_then(Value::as_str)
+            .filter(|id| workspaces.iter().any(|workspace| workspace.get("id").and_then(Value::as_str) == Some(id)))
+            .map(str::to_string)
+            .or_else(|| workspaces.first().and_then(|workspace| workspace.get("id")).and_then(Value::as_str).map(str::to_string));
+        ui["selectedWorkspaceId"] = selected.clone().map(Value::String).unwrap_or(Value::Null);
+        let selected_group = selected.as_ref().and_then(|id| workspaces.iter().find(|workspace| workspace.get("id").and_then(Value::as_str) == Some(id))).and_then(|workspace| workspace.get("groupId")).cloned().unwrap_or(Value::Null);
+        let current_group = ui.get("selectedGroupId").cloned().unwrap_or(json!("all"));
+        if current_group != json!("all") && !current_group.as_str().map(|id| group_ids.contains(&id.to_string())).unwrap_or(false) {
+            ui["selectedGroupId"] = if selected_group.is_null() { json!("all") } else { selected_group };
+        }
+        let mut worktrees = serde_json::Map::new();
+        for workspace in &workspaces {
+            let id = workspace.get("id").and_then(Value::as_str).unwrap_or_default();
+            let root = workspace.get("rootPath").and_then(Value::as_str).unwrap_or_default();
+            let mut options: Vec<String> = workspace.get("gitWorktrees").and_then(Value::as_array).cloned().unwrap_or_default()
+                .into_iter()
+                .filter(|tree| !tree.get("isMissing").and_then(Value::as_bool).unwrap_or(false))
+                .filter_map(|tree| tree.get("path").and_then(Value::as_str).map(str::to_string))
+                .filter(|path| Path::new(path).exists())
+                .collect();
+            let main = workspace.get("gitWorktrees").and_then(Value::as_array).and_then(|trees| trees.iter().find(|tree| tree.get("isMain").and_then(Value::as_bool).unwrap_or(false))).and_then(|tree| tree.get("path")).and_then(Value::as_str).map(str::to_string);
+            if !options.iter().any(|path| path == root) {
+                options.push(root.to_string());
+            }
+            let saved = ui.get("selectedWorktreeByWorkspace").and_then(|map| map.get(id)).and_then(Value::as_str).map(str::to_string);
+            let chosen = saved.filter(|path| options.iter().any(|option| option == path))
+                .or(main.filter(|path| options.iter().any(|option| option == path)))
+                .or_else(|| options.first().cloned())
+                .unwrap_or_else(|| root.to_string());
+            worktrees.insert(id.to_string(), Value::String(chosen));
+        }
+        ui["selectedWorktreeByWorkspace"] = Value::Object(worktrees);
+        let mut seen = std::collections::HashSet::new();
+        let collapsed: Vec<Value> = ui.get("collapsedGroupIds").and_then(Value::as_array).cloned().unwrap_or_default()
+            .into_iter()
+            .filter(|id| id.as_str() == Some("__ungrouped__") || id.as_str().map(|id| group_ids.contains(&id.to_string())).unwrap_or(false))
+            .filter(|id| seen.insert(id.to_string()))
+            .collect();
+        ui["collapsedGroupIds"] = json!(collapsed);
+        ui
+    }
+
+    pub fn set_ui_state(&self, ui: &Value) {
+        // Persist the raw selection, then read it back through the normalizer.
+        self.set("ui", ui.clone());
+        let normalized = self.get_ui_state();
+        self.set("ui", normalized);
     }
 
     pub fn set(&self, key: &str, value: Value) {
@@ -579,7 +737,17 @@ mod tests {
         assert!(path.with_file_name("workspace-manager.v11.backup.json").exists());
         assert_eq!(store.get("version"), json!(STORE_VERSION));
         assert_eq!(store.get("settings")["preferredShell"], json!("bash"));
-        for workspace in store.array("workspaces") {
+        assert_eq!(store.get("migrationNotes"), json!(["demo was also in 'Backend'; kept 'Active'"]));
+        let workspaces = store.array("workspaces");
+        let demo = &workspaces[0];
+        assert_eq!(demo["groupId"], json!("active"));
+        assert_eq!(demo["openTarget"], Value::Null);
+        assert_eq!(demo["pinnedEndpoints"], json!([{ "url": "http://localhost:3000", "label": "App" }]));
+        let ids: Vec<&str> = demo["projects"].as_array().unwrap().iter().map(|project| project["id"].as_str().unwrap_or_default()).collect();
+        assert_eq!(ids, vec!["root", "pkg-web"]);
+        assert_eq!(demo["projects"][0]["capabilities"], json!(["node", "python", "docker"]));
+        assert_eq!(demo["projects"][1]["source"], json!("declared"));
+        for workspace in workspaces {
             assert!(workspace.get("projects").map(Value::is_array).unwrap_or(false));
             assert!(workspace.get("quickLinks").map(Value::is_array).unwrap_or(false));
         }
@@ -593,6 +761,37 @@ mod tests {
         store.set("groups", json!([]));
         let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["version"], json!(STORE_VERSION));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn ui_selection_falls_back_to_existing_records() {
+        let (store, path) = temp_store(None);
+        store.set("groups", json!([{ "id": "g1", "name": "G", "order": 0 }]));
+        store.set("workspaces", json!([{ "id": "w1", "groupId": "g1", "rootPath": "/tmp", "gitWorktrees": [] }]));
+        store.set("ui", json!({
+            "selectedWorkspaceId": "gone",
+            "selectedGroupId": "gone",
+            "collapsedGroupIds": ["g1", "gone", "g1"],
+            "selectedWorktreeByWorkspace": { "gone": "/x" }
+        }));
+        let ui = store.get_ui_state();
+        assert_eq!(ui["selectedWorkspaceId"], json!("w1"));
+        assert_eq!(ui["selectedGroupId"], json!("g1"));
+        assert_eq!(ui["collapsedGroupIds"], json!(["g1"]));
+        assert_eq!(ui["selectedWorktreeByWorkspace"]["w1"], json!("/tmp"));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn settings_reject_a_missing_ca_certificate() {
+        let (store, path) = temp_store(None);
+        assert!(store.update_settings(&json!({ "nodeCaCertificate": "/does/not/exist.pem" })).is_err());
+        let certificate = path.parent().unwrap().join("ca.pem");
+        fs::write(&certificate, "certificate").unwrap();
+        let updated = store.update_settings(&json!({ "nodeCaCertificate": certificate.to_string_lossy() })).unwrap();
+        assert_eq!(updated["nodeCaCertificate"], json!(certificate.to_string_lossy()));
+        assert_eq!(store.get_settings()["nodeCaCertificate"], json!(certificate.to_string_lossy()));
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

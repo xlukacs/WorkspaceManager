@@ -1,7 +1,7 @@
 // One `ipc` command mirrors Electron's ipcMain.handle channels 1:1, so the
 // renderer-side adapter stays a thin mapping and ports channel by channel.
 use crate::pty::PtyManager;
-use crate::store::{default_settings, default_ui, Store};
+use crate::store::Store;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::process::Command;
@@ -33,14 +33,6 @@ fn platform() -> &'static str {
         "windows" => "win32",
         "macos" => "darwin",
         other => other,
-    }
-}
-
-fn merge(base: &mut Value, patch: Value) {
-    if let (Some(base), Some(patch)) = (base.as_object_mut(), patch.as_object()) {
-        for (key, value) in patch {
-            base.insert(key.clone(), value.clone());
-        }
     }
 }
 
@@ -107,7 +99,62 @@ pub(crate) fn resume_workspace(app: &AppHandle, backend: &Backend, workspace_id:
     Ok(json!({ "sessions": sessions, "warnings": warnings }))
 }
 
-pub(crate) fn pause_group(backend: &Backend, group_id: &str) -> Vec<Value> {
+fn comparable_path(value: &str) -> String {
+    let trimmed = value.trim_end_matches(['/', '\\']).replace('\\', "/");
+    if cfg!(target_os = "windows") { trimmed.to_lowercase() } else { trimmed }
+}
+
+/// forgetRemovedWorktrees: when a checkout is deleted, drop its consoles and any
+/// workspace rooted there (except the one that requested the cleanup).
+pub(crate) fn forget_removed_worktrees(store: &Store, backend: &Backend, keep_workspace_id: &str, removed_paths: &[String]) {
+    let removed: std::collections::HashSet<String> = removed_paths.iter().map(|path| comparable_path(path)).collect();
+    if removed.is_empty() {
+        return;
+    }
+    for session in store.array("terminals") {
+        let uses_removed = ["worktreePath", "cwd"]
+            .iter()
+            .filter_map(|key| session.get(*key).and_then(Value::as_str))
+            .any(|path| removed.contains(&comparable_path(path)));
+        if uses_removed {
+            let id = session.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+            let _ = backend.pty.kill(&id);
+            store.remove_entry("terminals", &id);
+        }
+    }
+    for workspace in store.array("workspaces") {
+        let id = workspace.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        if id == keep_workspace_id {
+            continue;
+        }
+        let root = workspace.get("rootPath").and_then(Value::as_str).unwrap_or_default();
+        if !removed.contains(&comparable_path(root)) {
+            continue;
+        }
+        for session in store.array("terminals") {
+            if session.get("workspaceId").and_then(Value::as_str) == Some(id.as_str()) {
+                let session_id = session.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+                let _ = backend.pty.kill(&session_id);
+                store.remove_entry("terminals", &session_id);
+            }
+        }
+        store.remove_entry("workspaces", &id);
+    }
+}
+
+/// Stop a workspace's consoles without marking them paused (lease cleanup).
+pub(crate) fn stop_workspace(backend: &Backend, workspace_id: &str) -> Vec<Value> {
+    for session in workspace_sessions(&backend.store, workspace_id) {
+        let id = session.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        let _ = backend.pty.kill(&id);
+        let _ = backend.store.update_entry("terminals", &id, |entry| {
+            entry["status"] = json!("stopped");
+        });
+    }
+    workspace_sessions(&backend.store, workspace_id)
+}
+
+fn pause_group(backend: &Backend, group_id: &str) -> Vec<Value> {
     group_workspace_ids(&backend.store, group_id)
         .iter()
         .flat_map(|workspace| pause_workspace(backend, workspace))
@@ -192,21 +239,50 @@ pub(crate) fn rescan_workspace(store: &Store, id: &str) -> Result<Value, String>
     Ok(upsert_workspace(store, merge_scanned(existing, scanned)))
 }
 
-/// Candidate folders under a path: the path itself when it looks like a project,
-/// otherwise its direct children (the common "pick the parent" import flow).
-fn candidates_from_path(path: &str) -> Vec<Value> {
-    if let Some(candidate) = crate::scan::detect_candidate(path) {
-        return vec![candidate];
-    }
-    std::fs::read_dir(path)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
-                .filter_map(|entry| crate::scan::detect_candidate(&entry.path().to_string_lossy()))
-                .collect()
+/// findCandidatesFromPaths: detect each path (or its children when the path
+/// itself is not a project) and include the git worktrees of git candidates.
+fn candidates_from_paths(paths: &[String]) -> Vec<Value> {
+    let direct: Vec<Value> = paths
+        .iter()
+        .flat_map(|path| {
+            if let Some(candidate) = crate::scan::detect_candidate(path) {
+                return vec![candidate];
+            }
+            std::fs::read_dir(path)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
+                        .filter_map(|entry| crate::scan::detect_candidate(&entry.path().to_string_lossy()))
+                        .collect()
+                })
+                .unwrap_or_default()
         })
-        .unwrap_or_default()
+        .collect();
+    let mut seen: std::collections::HashSet<String> = direct.iter().filter_map(|candidate| candidate.get("rootPath").and_then(Value::as_str).map(str::to_string)).collect();
+    let mut expanded = direct.clone();
+    for candidate in &direct {
+        if !candidate.get("hasGit").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let root = candidate.get("rootPath").and_then(Value::as_str).unwrap_or_default();
+        for worktree in crate::git::list_worktrees(root) {
+            if worktree.get("isBare").and_then(Value::as_bool).unwrap_or(false) {
+                continue;
+            }
+            let path = worktree.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            if let Some(mut found) = crate::scan::detect_candidate(&path) {
+                found["isGitWorktree"] = json!(!worktree.get("isMain").and_then(Value::as_bool).unwrap_or(false));
+                found["sourceWorkspacePath"] = json!(root);
+                expanded.push(found);
+            }
+        }
+    }
+    expanded.sort_by_key(|candidate| candidate.get("rootPath").and_then(Value::as_str).unwrap_or_default().to_string());
+    expanded
 }
 
 fn open_path(target: &str) -> Result<Value, String> {
@@ -310,11 +386,8 @@ pub(crate) fn spawn_step(
         },
         Arc::new(move |_id: &str, chunk: &str| {
             let _ = output_store.update_entry("terminals", &output_id, |entry| {
-                entry["buffer"] = json!(format!(
-                    "{}{}",
-                    entry.get("buffer").and_then(Value::as_str).unwrap_or_default(),
-                    chunk
-                ));
+                let previous = entry.get("buffer").and_then(Value::as_str).unwrap_or_default().to_string();
+                entry["buffer"] = json!(crate::buffer::append_terminal_buffer(previous, chunk));
                 entry["updatedAt"] = json!(now_ms() as u64);
             });
             let _ = output_app.emit(
@@ -343,6 +416,7 @@ pub(crate) fn run_steps(app: AppHandle, pty: PtyManager, store: Arc<Store>, sess
         let (exit_tx, exit_rx) = std::sync::mpsc::channel();
         if spawn_step(&app, &pty, &store, &session_id, &step, Some(exit_tx)).is_err() {
             let _ = store.update_entry("terminals", &session_id, |entry| entry["status"] = json!("failed"));
+            let _ = app.emit("terminals:exit", TerminalExit { session_id: session_id.clone(), exit_code: -1 });
             return;
         }
         let code = exit_rx.recv().unwrap_or(-1);
@@ -372,13 +446,11 @@ pub(crate) fn start_terminal(app: &AppHandle, backend: &Backend, session_id: &st
     });
     let pty = backend.pty.clone();
     let store = Arc::clone(&backend.store);
-    run_steps(app.clone(), pty, store, session_id.to_string(), vec![step]);
-    Ok(backend
-        .store
-        .array("terminals")
-        .into_iter()
-        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(session_id))
-        .unwrap_or(session))
+    let app = app.clone();
+    let id = session_id.to_string();
+    // A dev server runs until stopped: start it in the background and answer now.
+    std::thread::spawn(move || run_steps(app, pty, store, id, vec![step]));
+    Ok(session)
 }
 
 /// commands.run / commands.runCustom / docker.run: resolve the plan, create a
@@ -417,7 +489,12 @@ pub(crate) fn run_command(app: &AppHandle, backend: &Backend, command_id: &str, 
         "restorable": true
     });
     backend.store.push_entry("terminals", session.clone());
-    run_steps(app.clone(), backend.pty.clone(), Arc::clone(&backend.store), session_id, steps);
+    let app = app.clone();
+    let pty = backend.pty.clone();
+    let store = Arc::clone(&backend.store);
+    let id = session_id.clone();
+    // Long-running commands must not hold the IPC call open.
+    std::thread::spawn(move || run_steps(app, pty, store, id, steps));
     Ok(session)
 }
 
@@ -447,26 +524,12 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
     let store = &backend.store;
 
     let result = match channel {
-        "settings.get" => {
-            let settings = store.get("settings");
-            Ok(if settings.is_null() { default_settings() } else { settings })
-        }
-        "settings.update" => {
-            let mut settings = store.get("settings");
-            if settings.is_null() {
-                settings = default_settings();
-            }
-            merge(&mut settings, arg(0));
-            store.set("settings", settings.clone());
-            Ok(settings)
-        }
+        "settings.get" => Ok(store.get_settings()),
+        "settings.update" => store.update_settings(&arg(0)),
         "settings.platform" => Ok(json!(platform())),
-        "ui.get" => {
-            let ui = store.get("ui");
-            Ok(if ui.is_null() { default_ui() } else { ui })
-        }
+        "ui.get" => Ok(store.get_ui_state()),
         "ui.set" => {
-            store.set("ui", arg(0));
+            store.set_ui_state(&arg(0));
             Ok(Value::Null)
         }
         "groups.list" => {
@@ -599,11 +662,12 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
         }
         "workspaces.setCommandChain" => {
             let input = arg(0);
-            let workspace = input.get("workspaceId").and_then(Value::as_str).unwrap_or_default().to_string();
+            let workspace_id = input.get("workspaceId").and_then(Value::as_str).unwrap_or_default().to_string();
             let command = input.get("commandId").and_then(Value::as_str).unwrap_or_default().to_string();
-            let prerequisites = string_paths(input.get("prerequisiteIds"));
+            let workspace = find_workspace(store, &workspace_id)?;
+            let prerequisites = crate::commands::validate_chain(&workspace, &command, &string_paths(input.get("prerequisiteIds")))?;
             Ok(store
-                .update_entry("workspaces", &workspace, |entry| {
+                .update_entry("workspaces", &workspace_id, |entry| {
                     if !entry.get("commandChains").map(Value::is_object).unwrap_or(false) {
                         entry["commandChains"] = json!({});
                     }
@@ -620,8 +684,28 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
         "workspaces.setRunConfiguration" => {
             let input = arg(0);
             let workspace = input.get("workspaceId").and_then(Value::as_str).unwrap_or_default().to_string();
-            let actions: Vec<Value> = input.get("actions").and_then(Value::as_array).cloned().unwrap_or_default();
-            let default = input.get("defaultActionId").cloned().unwrap_or(Value::Null);
+            let mut actions: Vec<Value> = Vec::new();
+            for action in input.get("actions").and_then(Value::as_array).cloned().unwrap_or_default() {
+                let id = action.get("id").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+                let command = action.get("command").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+                let description = action.get("description").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+                if command.is_empty() || description.is_empty() {
+                    continue;
+                }
+                let id = if id.is_empty() { new_id("action") } else { id };
+                let next = json!({ "id": id, "command": command, "description": description });
+                if let Some(existing) = actions.iter_mut().find(|entry| entry.get("id") == next.get("id")) {
+                    *existing = next;
+                } else {
+                    actions.push(next);
+                }
+            }
+            let requested = input.get("defaultActionId").and_then(Value::as_str);
+            let default = requested
+                .filter(|id| actions.iter().any(|action| action.get("id").and_then(Value::as_str) == Some(*id)))
+                .map(|id| json!(id))
+                .or_else(|| actions.first().and_then(|action| action.get("id")).cloned())
+                .unwrap_or(Value::Null);
             Ok(store
                 .update_entry("workspaces", &workspace, |entry| {
                     entry["runActions"] = json!(actions);
@@ -632,9 +716,23 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
         "workspaces.setPinnedEndpoints" => {
             let input = arg(0);
             let workspace = input.get("workspaceId").and_then(Value::as_str).unwrap_or_default().to_string();
-            let endpoints = input.get("endpoints").cloned().unwrap_or(json!([]));
+            let mut endpoints: Vec<Value> = Vec::new();
+            for endpoint in input.get("endpoints").and_then(Value::as_array).cloned().unwrap_or_default() {
+                let url = endpoint.get("url").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+                let label = endpoint.get("label").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+                let valid = url.starts_with("http://") || url.starts_with("https://");
+                if !valid {
+                    continue;
+                }
+                let next = json!({ "url": url, "label": label });
+                if let Some(existing) = endpoints.iter_mut().find(|entry| entry.get("url") == next.get("url")) {
+                    *existing = next;
+                } else {
+                    endpoints.push(next);
+                }
+            }
             Ok(store
-                .update_entry("workspaces", &workspace, |entry| entry["pinnedEndpoints"] = endpoints)
+                .update_entry("workspaces", &workspace, |entry| entry["pinnedEndpoints"] = json!(endpoints))
                 .unwrap_or(Value::Null))
         }
         "links.upsert" => {
@@ -680,7 +778,14 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
                 let Some(root) = candidate.get("rootPath").and_then(Value::as_str) else { continue };
                 let existing = store.array("workspaces").into_iter().find(|workspace| workspace.get("rootPath").and_then(Value::as_str) == Some(root));
                 let target_group = existing.as_ref().and_then(|workspace| workspace.get("groupId").cloned()).or_else(|| group_id.clone().map(Value::String)).unwrap_or(Value::Null);
-                let order = existing.as_ref().and_then(|workspace| workspace.get("order").cloned()).unwrap_or(json!(store.array("workspaces").len()));
+                let order = existing.as_ref().and_then(|workspace| workspace.get("order").cloned()).unwrap_or_else(|| {
+                    let next = store.array("workspaces").iter()
+                        .filter(|workspace| workspace.get("groupId").cloned().unwrap_or(Value::Null) == target_group)
+                        .filter_map(|workspace| workspace.get("order").and_then(Value::as_i64))
+                        .max()
+                        .unwrap_or(-1) + 1;
+                    json!(next)
+                });
                 let scanned = crate::scan::scan_workspace(root, target_group.as_str());
                 let mut workspace = scanned;
                 workspace["groupId"] = target_group;
@@ -696,8 +801,7 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
         "workspaces.rescan" => rescan_workspace(store, &arg_str(0)),
         "workspaces.importCandidates" => {
             let input = arg(0);
-            let paths = string_paths(input.get("paths"));
-            Ok(json!(paths.iter().flat_map(|path| candidates_from_path(path)).collect::<Vec<_>>()))
+            Ok(json!(candidates_from_paths(&string_paths(input.get("paths")))))
         }
         "workspaces.getDetails" => Ok(store
             .array("workspaces")
@@ -771,7 +875,18 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
             .and_then(|entry| entry.get("quickLinks").cloned())
             .unwrap_or(json!([]))),
 
-        "terminals.restore" | "terminals.list" => Ok(json!(terminal_sessions(store))),
+        "terminals.restore" => {
+            // A pty does not survive a restart; mark them stopped once so the
+            // stored status matches what the UI shows.
+            for session in store.array("terminals") {
+                if session.get("status").and_then(Value::as_str) == Some("running") {
+                    let id = session.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let _ = store.update_entry("terminals", &id, |entry| entry["status"] = json!("stopped"));
+                }
+            }
+            Ok(json!(terminal_sessions(store)))
+        }
+        "terminals.list" => Ok(json!(terminal_sessions(store))),
         // Restored sessions have no live pty until they are restarted; like the
         // Electron terminal manager, input and resize for them are ignored.
         "terminals.write" => {
@@ -782,7 +897,11 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
             let _ = backend.pty.resize(&arg_str(0), arg(1).as_u64().unwrap_or(80) as u16, arg(2).as_u64().unwrap_or(24) as u16);
             Ok(Value::Null)
         }
-        "terminals.restart" => start_terminal(app, backend, &arg_str(0)),
+        "terminals.restart" => {
+            let id = arg_str(0);
+            let _ = backend.pty.kill(&id);
+            start_terminal(app, backend, &id)
+        }
         "terminals.pauseWorkspace" => Ok(json!(pause_workspace(backend, &arg_str(0)))),
         "terminals.resumeWorkspace" => resume_workspace(app, backend, &arg_str(0)),
         "terminals.pauseGroup" => Ok(json!(pause_group(backend, &arg_str(0)))),
@@ -885,6 +1004,7 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
             let workspace = find_workspace(store, &id)?;
             let root = workspace.get("rootPath").and_then(Value::as_str).unwrap_or_default();
             crate::git::remove_worktree(root, &worktree, false)?;
+            forget_removed_worktrees(store, backend, &id, &[worktree.clone()]);
             let worktrees = crate::git::list_worktrees(root);
             let updated = store
                 .update_entry("workspaces", &id, |entry| entry["gitWorktrees"] = json!(worktrees))
@@ -934,6 +1054,7 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
                     "failed": !result.errors.is_empty()
                 }),
             );
+            forget_removed_worktrees(store, backend, &id, &result.removed_paths);
             let worktrees = crate::git::list_worktrees(&root);
             let updated = store
                 .update_entry("workspaces", &id, |entry| entry["gitWorktrees"] = json!(worktrees))

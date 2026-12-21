@@ -57,20 +57,24 @@ pnpm build:linux         # desktop .deb + CLI .deb
 
 ## Known parity gaps (follow-ups)
 
-- **Workspace scan** - the Rust scan is simplified: no monorepo workspace glob
-  expansion, declared package list, Docker Compose service parsing or
-  worktree-aware checkout handling. Import and rescan can therefore find fewer
-  projects than the Electron scan did.
-- **Store migration** - the v11 decoder rebuilds root projects but is simpler
-  than `decodeWorkspaceState` (which fully rebuilds packages, environments and
-  migration notes). Existing v14 stores are read as-is.
-- **Terminal manager** - console buffer trimming (`terminalBuffer.ts`), the full
-  chain/exit bookkeeping and restored-session shell behavior are simpler.
-- **Leases** - the Rust queue starts the next lease and stops the environment,
-  but does not reproduce every per-target `control` detail of
-  `workspaceLeases.ts`; renewals are capped at ten minutes from admission.
 - **Windows** - ConPTY and process-tree kill are compile-checked in CI and use
   `taskkill /T /F`, but have not been exercised on a Windows machine; the NSIS
   installer has no signed `wsm` wrapper yet.
+- **Lease control** - stored command runs and stop/pause/resume are guarded by
+  the lease queue; a custom `wsm start --cwd ...` resolves its workspace after
+  the guard, so it is not pinned yet, and `kill-all` is not lease-guarded.
+- **Terminal manager** - chain step bookkeeping is not persisted per step
+  (only the final exit), and restored interactive sessions use a simple shell
+  invocation rather than replaying the last run plan.
+- **Workspace scan** - declared packages deeper than the four-level scan are
+  not discovered (the TypeScript glob had no depth limit), and scan is not
+  concurrency-limited.
 - **Webviews** - WebGL/xterm fidelity was only exercised on WebKitGTK.
 - **Signing, notarization and auto-update** are not implemented.
+
+Closed in follow-up work: console buffer trimming and xterm leak filtering, the
+full v11 store migration (group membership, migration notes, package projects,
+pinned ports), project discovery parity (declared workspace globs, monorepo
+packages, Compose services, Python environments, worktree exclusion), worktree
+cleanup forgetting removed consoles/workspaces, lease FIFO position, the
+ten-minute renewal cap, and chain validation before saving.

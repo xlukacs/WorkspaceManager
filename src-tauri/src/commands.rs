@@ -442,6 +442,28 @@ fn expand(index: &Index, chains: &Map<String, Value>, id: &str) -> Result<Vec<Va
     Ok(ordered)
 }
 
+/// validateWorkspaceCommandChain: reject unknown/self prerequisites and cycles
+/// before storing a chain.
+pub fn validate_chain(workspace: &Value, command_id: &str, prerequisites: &[String]) -> Result<Vec<String>, String> {
+    let index = command_index(workspace, field(workspace, "rootPath"));
+    if index.get(command_id).is_none() {
+        return Err(format!("Unknown command: {command_id}"));
+    }
+    let mut ids: Vec<String> = Vec::new();
+    for id in prerequisites {
+        if !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    if ids.iter().any(|id| id == command_id) {
+        return Err("A command cannot depend on itself.".to_string());
+    }
+    let mut chains = workspace.get("commandChains").and_then(Value::as_object).cloned().unwrap_or_default();
+    chains.insert(command_id.to_string(), serde_json::json!(ids));
+    expand(&index, &chains, command_id)?;
+    Ok(ids)
+}
+
 /// resolveRunPlan: the shell steps for a command, expanding prerequisite chains.
 pub fn resolve_run_plan(workspace: &Value, command_id: &str, worktree: Option<&str>) -> Result<Option<Value>, String> {
     let checkout = resolve_worktree_path(workspace, worktree)?;
@@ -587,6 +609,19 @@ mod tests {
         let commands = docker["groups"][0]["commands"].as_array().unwrap();
         assert!(commands.iter().all(|command| field(command, "kind") == "docker"));
         assert_eq!(commands[0]["shellLine"], commands[0]["script"]);
+    }
+
+    #[test]
+    fn validates_chains_before_storing() {
+        let workspace = workspace();
+        assert_eq!(
+            validate_chain(&workspace, "w1::root::dev", &["w1::root::test".into(), "w1::root::test".into()]).unwrap(),
+            vec!["w1::root::test"]
+        );
+        assert!(validate_chain(&workspace, "w1::root::dev", &["w1::root::dev".into()]).unwrap_err().contains("cannot depend on itself"));
+        assert!(validate_chain(&workspace, "w1::root::dev", &["unknown".into()]).unwrap_err().contains("Unknown prerequisite"));
+        // build already depends on test, so test -> build is a cycle.
+        assert!(validate_chain(&workspace, "w1::root::test", &["w1::root::build".into()]).unwrap_err().contains("cycle"));
     }
 }
 

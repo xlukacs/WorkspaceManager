@@ -173,16 +173,6 @@ mod tests {
         Harness { manager, output, exits }
     }
 
-    fn wait_for(output: &Arc<Mutex<String>>, needle: &str) {
-        for _ in 0..100 {
-            if output.lock().unwrap().contains(needle) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        panic!("timed out waiting for {needle:?} in {:?}", output.lock().unwrap());
-    }
-
     #[test]
     fn streams_output_and_reports_the_exit_code() {
         let harness = start(&["--norc", "-i"]);

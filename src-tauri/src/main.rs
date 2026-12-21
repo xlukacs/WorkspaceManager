@@ -1,3 +1,4 @@
+mod buffer;
 mod cli_server;
 mod commands;
 mod git;
