@@ -102,6 +102,21 @@ mod tests {
     }
 
     #[test]
+    fn classifies_worktrees_for_cleanup() {
+        let options = CleanupOptions { max_age_days: 7.0, now: 1_000_000, protect_paths: vec!["/repo".into()], include_dirty: false };
+        let base = json!({ "path": "/repo/wt", "isBare": false, "isMain": false, "isLocked": false, "isMissing": false, "isDirty": false, "lastActivityAt": 0 });
+        assert_eq!(classify_worktree(&base, &options), (true, "stale"));
+        assert_eq!(classify_worktree(&json!({ "path": "/repo/wt", "isMain": true }), &options), (false, "main"));
+        assert_eq!(classify_worktree(&json!({ "path": "/repo", "lastActivityAt": 0 }), &options), (false, "protected"));
+        assert_eq!(classify_worktree(&json!({ "path": "/repo/wt", "isDirty": true, "lastActivityAt": 0 }), &options), (false, "dirty"));
+        assert_eq!(classify_worktree(&json!({ "path": "/repo/wt", "lastActivityAt": 999_000 }), &options), (false, "too-new"));
+        assert_eq!(classify_worktree(&json!({ "path": "/repo/wt" }), &options), (false, "unknown-age"));
+        assert_eq!(classify_worktree(&json!({ "path": "/repo/wt", "isMissing": true }), &options), (true, "missing"));
+        let include_dirty = CleanupOptions { max_age_days: 7.0, now: 1_000_000, protect_paths: vec![], include_dirty: true };
+        assert_eq!(classify_worktree(&json!({ "path": "/repo/wt", "isDirty": true, "lastActivityAt": 0 }), &include_dirty), (true, "stale"));
+    }
+
+    #[test]
     fn sanitizes_branch_names_for_directories() {
         assert_eq!(sanitize_branch_directory_name("refs/heads/feature/login flow"), "feature-login-flow");
         assert_eq!(sanitize_branch_directory_name("///"), "worktree");
@@ -203,7 +218,18 @@ pub fn parse_worktree_list(output: &str, workspace_root: &str) -> Vec<Value> {
     worktrees
 }
 
-/// Enrich with the cheap facts the UI shows: is it still on disk, is it dirty.
+fn mtime_seconds(path: &str) -> Option<i64> {
+    std::fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs() as i64)
+}
+
+/// Enrich with the facts the UI shows: on disk, dirty, and last activity
+/// (newest of the last commit and the checkout's filesystem mtimes).
 fn enrich(mut worktree: Value) -> Value {
     let path = worktree.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
     if !std::path::Path::new(&path).exists() {
@@ -211,6 +237,18 @@ fn enrich(mut worktree: Value) -> Value {
         return worktree;
     }
     worktree["isDirty"] = json!(run_git(&path, &["status", "--porcelain"]).map(|out| !out.trim().is_empty()).unwrap_or(false));
+    let mut stamps: Vec<i64> = Vec::new();
+    if let Ok(commit) = run_git(&path, &["log", "-1", "--pretty=format:%ct"]) {
+        if let Ok(timestamp) = commit.trim().parse::<i64>() {
+            stamps.push(timestamp);
+        }
+    }
+    for target in [path.clone(), format!("{path}/.git")] {
+        stamps.extend(mtime_seconds(&target));
+    }
+    let last = stamps.into_iter().max();
+    worktree["lastActivityAt"] = json!(last);
+    worktree["lastActivityRelative"] = json!(last.map(relative_time));
     worktree
 }
 
@@ -269,4 +307,114 @@ pub fn remove_worktree(root: &str, worktree: &str, force: bool) -> Result<(), St
     run_git(root, &args)?;
     let _ = run_git(root, &["worktree", "prune", "--expire", "now"]);
     Ok(())
+}
+
+// ---- cleanup ----
+
+pub const DEFAULT_CLEANUP_MAX_AGE_DAYS: f64 = 7.0;
+
+pub struct CleanupOptions {
+    pub max_age_days: f64,
+    pub now: i64,
+    pub protect_paths: Vec<String>,
+    pub include_dirty: bool,
+}
+
+impl CleanupOptions {
+    fn cutoff(&self) -> i64 {
+        let days = if self.max_age_days.is_finite() && self.max_age_days > 0.0 { self.max_age_days } else { DEFAULT_CLEANUP_MAX_AGE_DAYS };
+        self.now - (days * 86_400.0).floor() as i64
+    }
+}
+
+fn normalize(value: &str) -> String {
+    value.replace('\\', "/").trim_end_matches('/').to_lowercase()
+}
+
+/// classifyWorktreeForCleanup from worktreeCleanup.ts: eligible, or why not.
+pub fn classify_worktree(worktree: &Value, options: &CleanupOptions) -> (bool, &'static str) {
+    let flag = |key: &str| worktree.get(key).and_then(Value::as_bool).unwrap_or(false);
+    if flag("isBare") { return (false, "bare"); }
+    if flag("isMain") { return (false, "main"); }
+    if flag("isLocked") { return (false, "locked"); }
+    let path = worktree.get("path").and_then(Value::as_str).unwrap_or_default();
+    if options.protect_paths.iter().any(|protect| normalize(protect) == normalize(path)) {
+        return (false, "protected");
+    }
+    if flag("isMissing") { return (true, "missing"); }
+    if flag("isDirty") && !options.include_dirty { return (false, "dirty"); }
+    let Some(activity) = worktree.get("lastActivityAt").and_then(Value::as_i64) else {
+        return (false, "unknown-age");
+    };
+    if activity > options.cutoff() { return (false, "too-new"); }
+    (true, "stale")
+}
+
+pub struct CleanupResult {
+    pub removed_paths: Vec<String>,
+    pub skipped: Vec<(String, &'static str)>,
+    pub errors: Vec<String>,
+}
+
+pub fn cleanup_worktrees(
+    root: &str,
+    options: CleanupOptions,
+    requested: Option<Vec<String>>,
+    mut on_progress: impl FnMut(usize, usize, &[String], &[String], Option<&str>),
+) -> CleanupResult {
+    let requested: Option<Vec<String>> = requested.map(|paths| paths.iter().map(|path| normalize(path)).collect());
+    let protect = options.protect_paths.clone();
+    let worktrees: Vec<Value> = list_worktrees(root)
+        .into_iter()
+        .filter(|worktree| match &requested {
+            None => true,
+            Some(paths) => {
+                let path = worktree.get("path").and_then(Value::as_str).unwrap_or_default();
+                paths.contains(&normalize(path))
+            }
+        })
+        .collect();
+
+    let mut skipped: Vec<(String, &'static str)> = Vec::new();
+    let mut candidates: Vec<Value> = Vec::new();
+    for worktree in worktrees {
+        let (eligible, reason) = classify_worktree(&worktree, &options);
+        if eligible {
+            candidates.push(worktree);
+        } else if reason != "stale" && reason != "missing" {
+            skipped.push((worktree.get("path").and_then(Value::as_str).unwrap_or_default().to_string(), reason));
+        }
+    }
+
+    let total = candidates.len();
+    let mut removed_paths: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut completed = 0;
+    on_progress(completed, total, &removed_paths, &errors, None);
+
+    for candidate in candidates {
+        let path = candidate.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
+        on_progress(completed, total, &removed_paths, &errors, Some(&path));
+        // Re-check: a long run can outlive the first inspection.
+        let fresh = enrich(candidate.clone());
+        let (eligible, reason) = classify_worktree(&fresh, &options);
+        if !eligible {
+            if reason != "stale" && reason != "missing" {
+                skipped.push((path.clone(), reason));
+            }
+            continue;
+        }
+        let force = options.include_dirty
+            || fresh.get("isMissing").and_then(Value::as_bool).unwrap_or(false);
+        match remove_worktree(root, &path, force) {
+            Ok(()) => removed_paths.push(path),
+            Err(error) => errors.push(error),
+        }
+        completed += 1;
+        on_progress(completed, total, &removed_paths, &errors, None);
+    }
+
+    let _ = run_git(root, &["worktree", "prune", "--expire", "now"]);
+    let _ = protect;
+    CleanupResult { removed_paths, skipped, errors }
 }

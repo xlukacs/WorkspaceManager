@@ -2,6 +2,7 @@ mod commands;
 mod git;
 mod ipc;
 mod pty;
+mod scan;
 mod store;
 
 use ipc::Backend;
@@ -11,9 +12,54 @@ use std::sync::Arc;
 use store::Store;
 use tauri::{AppHandle, State};
 
+/// Folder picking needs the UI thread, so this command is async and the
+/// dialog resolves the import arguments before dispatch.
+async fn pick_folders(app: &AppHandle, multiple: bool) -> Vec<String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if multiple {
+        app.dialog().file().pick_folders(move |paths| {
+            let _ = tx.send(paths);
+        });
+    } else {
+        app.dialog().file().pick_folder(move |path| {
+            let _ = tx.send(path.map(|path| vec![path]));
+        });
+    }
+    rx.await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|path| path.into_path().ok())
+        .map(|path| path.to_string_lossy().to_string())
+        .collect()
+}
+
 #[tauri::command]
-fn ipc(app: AppHandle, backend: State<'_, Backend>, channel: String, args: Option<Vec<Value>>) -> Result<Value, String> {
-    ipc::dispatch(&app, &backend, &channel, &args.unwrap_or_default())
+async fn ipc(app: AppHandle, backend: State<'_, Backend>, channel: String, args: Option<Vec<Value>>) -> Result<Value, String> {
+    let mut args = args.unwrap_or_default();
+    if channel == "workspaces.importCandidates" {
+        let mode = args.first().and_then(|input| input.get("mode")).and_then(Value::as_str).unwrap_or("paths").to_string();
+        if mode != "paths" {
+            let picked = pick_folders(&app, mode == "folders").await;
+            // Parent mode lists the chosen folder's children, like findCandidatesInParent.
+            let paths = if mode == "parent" {
+                picked
+                    .first()
+                    .map(|parent| {
+                        std::fs::read_dir(parent)
+                            .map(|entries| entries.flatten().filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false)).map(|entry| entry.path().to_string_lossy().to_string()).collect::<Vec<_>>())
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default()
+            } else {
+                picked
+            };
+            args = vec![serde_json::json!({ "mode": "paths", "paths": paths })];
+        }
+    }
+    ipc::dispatch(&app, &backend, &channel, &args)
 }
 
 #[tauri::command]
@@ -49,11 +95,22 @@ fn pty_kill(manager: State<'_, PtyManager>, id: String) -> Result<(), String> {
     manager.kill(&id)
 }
 
+static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 fn main() {
+    START.get_or_init(std::time::Instant::now);
     let backend = Backend { store: Arc::new(Store::load().expect("load workspace store")), pty: PtyManager::default() };
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(backend)
         .invoke_handler(tauri::generate_handler![ipc, pty_spawn, pty_write, pty_resize, pty_kill])
+        .on_page_load(|_webview, payload| {
+            // Env-gated so normal runs stay quiet.
+            if std::env::var("WSM_SPIKE_TIMING").is_ok() && matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                let elapsed = START.get().map(|start| start.elapsed().as_millis()).unwrap_or(0);
+                println!("[timing] page finished at {elapsed} ms");
+            }
+        })
         .setup(|app| {
             // Automation hook: run JS in the window after it loads.
             if let Ok(script) = std::env::var("WSM_SPIKE_EVAL") {

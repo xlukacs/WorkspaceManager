@@ -16,9 +16,12 @@ full app still lives in `src/`.
 - `src-tauri/src/commands.rs`: Rust port of `commandIndex`,
   `listWorkspaceCommands` and `resolveRunPlan` (`workspaceCommands.ts`),
   powering the Scripts and Docker panels and running their commands.
-- `src-tauri/src/git.rs`: Rust port of the git summary and the worktree
-  operations (list, create, remove, convert to a `.worktrees` layout) from
-  `git.ts`.
+- `src-tauri/src/git.rs`: Rust port of the git summary, the worktree
+  operations (list, create, remove, convert to a `.worktrees` layout) and the
+  cleanup classification from `git.ts` / `worktreeCleanup.ts`.
+- `src-tauri/src/scan.rs`: simplified Rust port of the workspace scan used by
+  import (root + nested `package.json` projects, docker/python detection, git
+  summary and worktrees). Ids use the same hash as `createId`.
 - `src-tauri/src/ipc.rs`: one `ipc` command that mirrors Electron's
   `ipcMain.handle` channel names 1:1 (`settings.get`, `workspaces.list`,
   `terminals.restore`, ...). Channels are ported one at a time; unported ones
@@ -39,12 +42,17 @@ full app still lives in `src/`.
 | --- | --- | --- |
 | Installed size | 241 MB unpacked (234 MB runtime) | **8.1 MB** release binary, stripped (12.3 MB unstripped) + system webview |
 | App payload | 7.2 MB (`app.asar` + node-pty) | ~1 MB frontend embedded in the binary |
-| Launch | not measured here | launches and runs; the real UI mounts |
+| Cold start to first page load | 465-484 ms (Electron `did-finish-load`) | 929-956 ms (WebKitGTK `page finished`) |
 | PTY | node-pty | `portable-pty`, 3 tests pass (output + exit code, resize, kill) |
 
 The runtime saving comes from using the OS webview (`WebKitGTK` here,
 `WebView2` on Windows, `WKWebView` on macOS) and from Rust having no bundled
 JS engine.
+
+Cold start is the counter-point: on Linux, WebKitGTK takes about twice as long
+as Electron's Chromium to show the loaded page. Size and startup trade off
+against each other here, and the Windows result (WebView2) may differ; it was
+not measured.
 
 The real renderer was verified to mount by having the page report its rendered
 text (`WSM_SPIKE_REPORT=1`). It showed the sidebar, workspace, worktrees and
@@ -92,6 +100,11 @@ Windows uses WebView2 (preinstalled on Windows 11) and the MSVC toolchain.
   step ended the run with its exit code).
 - Worktree create/remove round-trips against a real repository: a linked
   checkout appeared in `git worktree list` and was removed again.
+- Writes (groups, workspace rename/move/remove/favorites/chains/run config/
+  endpoints, links) update the in-memory store; `WSM_SPIKE_WRITE=1` also
+  persists them to disk (off by default so real data is never touched).
+- Import scans a folder into a workspace record (`workspaces.add`), and the
+  folder picker uses the Tauri dialog plugin.
 - The binary is ~8 MB stripped vs 241 MB for Electron.
 
 ## What is not proven
@@ -102,11 +115,10 @@ Windows uses WebView2 (preinstalled on Windows 11) and the MSVC toolchain.
 - **xterm fidelity across webviews**: WebGL was not tested in WebKitGTK (the
   current Electron app already falls back to the DOM renderer on Linux), and
   nothing ran on WKWebView.
-- **Cold start**: no numbers yet.
-- **Ported surface**: reads work (settings, ui, groups, workspaces, terminals,
-  links, migration notes), command/docker discovery and runs (including
-  chains) are ported, as are the git summary and worktree create/remove/convert.
-  Worktree cleanup, import and most writes are not ported and return an error.
+- **Ported surface**: reads, writes, command/docker discovery, runs
+  (including chains), git summary, worktree create/remove/convert/cleanup and
+  import are ported.
+- **Slower startup on Linux** than Electron (see the table).
 - Packaged installers, signing, updater, macOS polish.
 
 ## Next steps if this is pursued

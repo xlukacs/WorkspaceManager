@@ -68,6 +68,24 @@ impl Store {
         if let Some(object) = self.state.lock().unwrap().as_object_mut() {
             object.insert(key.to_string(), value);
         }
+        self.persist();
+    }
+
+    /// Opt-in disk persistence for the spike (WSM_SPIKE_WRITE=1). Off by default
+    /// so experimenting never touches the real workspace manager store.
+    fn persist(&self) {
+        if std::env::var("WSM_SPIKE_WRITE").as_deref() != Ok("1") {
+            return;
+        }
+        let state = self.state.lock().unwrap();
+        let temporary = self.path.with_extension("json.spike-tmp");
+        let written = serde_json::to_string_pretty(&*state)
+            .map_err(|error| error.to_string())
+            .and_then(|raw| fs::write(&temporary, raw).map_err(|error| error.to_string()))
+            .and_then(|_| fs::rename(&temporary, &self.path).map_err(|error| error.to_string()));
+        if let Err(error) = written {
+            eprintln!("[spike] could not persist store: {error}");
+        }
     }
 
     /// Mutate one array entry that has `"id": id`, returning the new entry.

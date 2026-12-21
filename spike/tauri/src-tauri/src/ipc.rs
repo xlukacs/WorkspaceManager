@@ -65,6 +65,99 @@ fn terminal_sessions(store: &Store) -> Vec<Value> {
         .collect()
 }
 
+fn workspace_sessions(store: &Store, workspace_id: &str) -> Vec<Value> {
+    store
+        .array("terminals")
+        .into_iter()
+        .filter(|session| session.get("workspaceId").and_then(Value::as_str) == Some(workspace_id))
+        .collect()
+}
+
+fn group_workspace_ids(store: &Store, group_id: &str) -> Vec<String> {
+    store
+        .array("workspaces")
+        .into_iter()
+        .filter(|workspace| workspace.get("groupId").and_then(Value::as_str) == Some(group_id))
+        .filter_map(|workspace| workspace.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect()
+}
+
+/// Stop a workspace's consoles and remember they were paused, not closed.
+fn pause_workspace(backend: &Backend, workspace_id: &str) -> Vec<Value> {
+    for session in workspace_sessions(&backend.store, workspace_id) {
+        let id = session.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        let _ = backend.pty.kill(&id);
+        let _ = backend.store.update_entry("terminals", &id, |entry| {
+            entry["workspacePaused"] = json!(true);
+            entry["status"] = json!("stopped");
+        });
+    }
+    workspace_sessions(&backend.store, workspace_id)
+}
+
+fn resume_workspace(app: &AppHandle, backend: &Backend, workspace_id: &str) -> Result<Value, String> {
+    let mut sessions = Vec::new();
+    let mut warnings = Vec::new();
+    for session in workspace_sessions(&backend.store, workspace_id) {
+        if !session.get("workspacePaused").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let id = session.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        match start_terminal(app, backend, &id) {
+            Ok(restarted) => {
+                let _ = backend.store.update_entry("terminals", &id, |entry| entry["workspacePaused"] = json!(false));
+                sessions.push(restarted);
+            }
+            Err(error) => warnings.push(format!("{}: {error}", session.get("title").and_then(Value::as_str).unwrap_or(&id))),
+        }
+    }
+    Ok(json!({ "sessions": sessions, "warnings": warnings }))
+}
+
+fn pause_group(backend: &Backend, group_id: &str) -> Vec<Value> {
+    group_workspace_ids(&backend.store, group_id)
+        .iter()
+        .flat_map(|workspace| pause_workspace(backend, workspace))
+        .collect()
+}
+
+fn resume_group(app: &AppHandle, backend: &Backend, group_id: &str) -> Result<Value, String> {
+    let mut sessions = Vec::new();
+    let mut warnings = Vec::new();
+    for workspace in group_workspace_ids(&backend.store, group_id) {
+        let result = resume_workspace(app, backend, &workspace)?;
+        sessions.extend(result.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default());
+        warnings.extend(string_paths(result.get("warnings")));
+    }
+    Ok(json!({ "sessions": sessions, "warnings": warnings }))
+}
+
+fn kill_group(backend: &Backend, group_id: &str) -> Vec<Value> {
+    let mut killed = Vec::new();
+    for workspace in group_workspace_ids(&backend.store, group_id) {
+        for session in workspace_sessions(&backend.store, &workspace) {
+            let id = session.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+            let _ = backend.pty.kill(&id);
+            backend.store.remove_entry("terminals", &id);
+            killed.push(session);
+        }
+    }
+    killed
+}
+
+fn new_id(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    format!("{prefix}-{}-{}", now_ms(), COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+fn string_paths(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
 fn find_workspace(store: &Store, id: &str) -> Result<Value, String> {
     store
         .array("workspaces")
@@ -73,7 +166,7 @@ fn find_workspace(store: &Store, id: &str) -> Result<Value, String> {
         .ok_or_else(|| format!("Workspace not found: {id}"))
 }
 
-fn now_ms() -> u128 {
+pub fn now_ms() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis())
@@ -271,6 +364,202 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
             groups.sort_by_key(|group| group.get("order").and_then(Value::as_i64).unwrap_or(0));
             Ok(json!(groups))
         }
+        "groups.create" => {
+            let input = arg(0);
+            let name = input.get("name").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+            if name.is_empty() {
+                return Err("Group name cannot be empty.".to_string());
+            }
+            let mut groups = store.array("groups");
+            let group = json!({
+                "id": new_id("group"),
+                "name": name,
+                "order": groups.len(),
+                "color": input.get("color").cloned().unwrap_or(Value::Null)
+            });
+            groups.push(group.clone());
+            store.set("groups", json!(groups));
+            Ok(group)
+        }
+        "groups.update" => {
+            let input = arg(0);
+            let id = input.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+            let mut updated = Value::Null;
+            if store
+                .update_entry("groups", &id, |entry| {
+                    if let Some(name) = input.get("name").and_then(Value::as_str).map(str::trim).filter(|name| !name.is_empty()) {
+                        entry["name"] = json!(name);
+                    }
+                    if input.get("color").is_some() {
+                        entry["color"] = input.get("color").cloned().unwrap_or(Value::Null);
+                    }
+                    updated = entry.clone();
+                })
+                .is_some()
+            {
+                store.set("groups", json!(store.array("groups")));
+            }
+            Ok(updated)
+        }
+        "groups.delete" => {
+            let id = arg_str(0);
+            let groups: Vec<Value> = store.array("groups").into_iter().filter(|group| group.get("id").and_then(Value::as_str) != Some(id.as_str())).collect();
+            store.set("groups", json!(groups));
+            let mut workspaces = store.array("workspaces");
+            for workspace in &mut workspaces {
+                if workspace.get("groupId").and_then(Value::as_str) == Some(id.as_str()) {
+                    workspace["groupId"] = Value::Null;
+                }
+            }
+            store.set("workspaces", json!(workspaces.clone()));
+            Ok(json!(workspaces))
+        }
+        "groups.reorder" => {
+            let ids = string_paths(arg(0).get("ids"));
+            let mut groups = store.array("groups");
+            groups.sort_by_key(|group| ids.iter().position(|id| Some(id.as_str()) == group.get("id").and_then(Value::as_str)).unwrap_or(usize::MAX));
+            for (index, group) in groups.iter_mut().enumerate() {
+                group["order"] = json!(index);
+            }
+            store.set("groups", json!(groups.clone()));
+            Ok(json!(groups))
+        }
+        "workspaces.rename" => {
+            let input = arg(0);
+            let id = input.get("workspaceId").and_then(Value::as_str).unwrap_or_default().to_string();
+            let name = input.get("name").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+            if name.is_empty() {
+                return Err("Workspace name cannot be empty.".to_string());
+            }
+            Ok(store
+                .update_entry("workspaces", &id, |entry| {
+                    entry["name"] = json!(name);
+                    entry["nameOverride"] = json!(name);
+                })
+                .unwrap_or(Value::Null))
+        }
+        "workspaces.move" => {
+            let input = arg(0);
+            let id = input.get("workspaceId").and_then(Value::as_str).unwrap_or_default().to_string();
+            let group = input.get("groupId").cloned().unwrap_or(Value::Null);
+            let index = input.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let mut workspaces = store.array("workspaces");
+            let Some(position) = workspaces.iter().position(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str())) else {
+                return Err(format!("Workspace not found: {id}"));
+            };
+            let mut workspace = workspaces.remove(position);
+            workspace["groupId"] = group.clone();
+            let mut siblings: Vec<usize> = workspaces
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.get("groupId").cloned().unwrap_or(Value::Null) == group)
+                .map(|(index, _)| index)
+                .collect();
+            siblings.sort_by_key(|index| workspaces[*index].get("order").and_then(Value::as_i64).unwrap_or(0));
+            let insert_at = siblings.get(index).copied().unwrap_or(workspaces.len());
+            workspaces.insert(insert_at, workspace);
+            for (order, entry) in workspaces.iter_mut().enumerate() {
+                entry["order"] = json!(order);
+            }
+            store.set("workspaces", json!(workspaces.clone()));
+            Ok(json!(workspaces))
+        }
+        "workspaces.remove" => {
+            let id = arg_str(0);
+            store.remove_entry("workspaces", &id);
+            let terminals: Vec<Value> = store.array("terminals").into_iter().filter(|terminal| terminal.get("workspaceId").and_then(Value::as_str) != Some(id.as_str())).collect();
+            store.set("terminals", json!(terminals));
+            Ok(Value::Null)
+        }
+        "workspaces.toggleFavoriteCommand" => {
+            let input = arg(0);
+            let workspace = input.get("workspaceId").and_then(Value::as_str).unwrap_or_default().to_string();
+            let command = input.get("commandId").and_then(Value::as_str).unwrap_or_default().to_string();
+            Ok(store
+                .update_entry("workspaces", &workspace, |entry| {
+                    let mut favorites = string_paths(entry.get("favoriteCommandIds"));
+                    if favorites.contains(&command) {
+                        favorites.retain(|id| id != &command);
+                    } else {
+                        favorites.push(command.clone());
+                    }
+                    entry["favoriteCommandIds"] = json!(favorites);
+                })
+                .unwrap_or(Value::Null))
+        }
+        "workspaces.setCommandChain" => {
+            let input = arg(0);
+            let workspace = input.get("workspaceId").and_then(Value::as_str).unwrap_or_default().to_string();
+            let command = input.get("commandId").and_then(Value::as_str).unwrap_or_default().to_string();
+            let prerequisites = string_paths(input.get("prerequisiteIds"));
+            Ok(store
+                .update_entry("workspaces", &workspace, |entry| {
+                    if !entry.get("commandChains").map(Value::is_object).unwrap_or(false) {
+                        entry["commandChains"] = json!({});
+                    }
+                    if prerequisites.is_empty() {
+                        if let Some(chains) = entry.get_mut("commandChains").and_then(Value::as_object_mut) {
+                            chains.remove(&command);
+                        }
+                    } else {
+                        entry["commandChains"][&command] = json!(prerequisites);
+                    }
+                })
+                .unwrap_or(Value::Null))
+        }
+        "workspaces.setRunConfiguration" => {
+            let input = arg(0);
+            let workspace = input.get("workspaceId").and_then(Value::as_str).unwrap_or_default().to_string();
+            let actions: Vec<Value> = input.get("actions").and_then(Value::as_array).cloned().unwrap_or_default();
+            let default = input.get("defaultActionId").cloned().unwrap_or(Value::Null);
+            Ok(store
+                .update_entry("workspaces", &workspace, |entry| {
+                    entry["runActions"] = json!(actions);
+                    entry["defaultRunActionId"] = default;
+                })
+                .unwrap_or(Value::Null))
+        }
+        "workspaces.setPinnedEndpoints" => {
+            let input = arg(0);
+            let workspace = input.get("workspaceId").and_then(Value::as_str).unwrap_or_default().to_string();
+            let endpoints = input.get("endpoints").cloned().unwrap_or(json!([]));
+            Ok(store
+                .update_entry("workspaces", &workspace, |entry| entry["pinnedEndpoints"] = endpoints)
+                .unwrap_or(Value::Null))
+        }
+        "links.upsert" => {
+            let input = arg(0);
+            let workspace = input.get("workspaceId").and_then(Value::as_str).unwrap_or_default().to_string();
+            let link = input.get("link").cloned().unwrap_or(Value::Null);
+            let id = link.get("id").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| new_id("link"));
+            let next = json!({
+                "id": id,
+                "label": link.get("label").and_then(Value::as_str).unwrap_or_default().trim(),
+                "url": link.get("url").and_then(Value::as_str).unwrap_or_default().trim()
+            });
+            let mut links: Vec<Value> = Vec::new();
+            store.update_entry("workspaces", &workspace, |entry| {
+                let mut existing = entry.get("quickLinks").and_then(Value::as_array).cloned().unwrap_or_default();
+                existing.retain(|item| item.get("id") != next.get("id"));
+                existing.push(next.clone());
+                entry["quickLinks"] = json!(existing);
+                links = existing;
+            });
+            Ok(json!(links))
+        }
+        "links.delete" => {
+            let workspace = arg_str(0);
+            let link = arg_str(1);
+            let mut links: Vec<Value> = Vec::new();
+            store.update_entry("workspaces", &workspace, |entry| {
+                let existing: Vec<Value> = entry.get("quickLinks").and_then(Value::as_array).cloned().unwrap_or_default()
+                    .into_iter().filter(|item| item.get("id").and_then(Value::as_str) != Some(link.as_str())).collect();
+                entry["quickLinks"] = json!(existing);
+                links = existing;
+            });
+            Ok(json!(links))
+        }
+
         "workspaces.list" => Ok(json!(store.array("workspaces"))),
         "workspaces.getDetails" => Ok(store
             .array("workspaces")
@@ -339,6 +628,11 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
             Ok(Value::Null)
         }
         "terminals.restart" => start_terminal(app, backend, &arg_str(0)),
+        "terminals.pauseWorkspace" => Ok(json!(pause_workspace(backend, &arg_str(0)))),
+        "terminals.resumeWorkspace" => resume_workspace(app, backend, &arg_str(0)),
+        "terminals.pauseGroup" => Ok(json!(pause_group(backend, &arg_str(0)))),
+        "terminals.resumeGroup" => resume_group(app, backend, &arg_str(0)),
+        "terminals.killGroup" => Ok(json!(kill_group(backend, &arg_str(0)))),
         "commands.run" => run_command(app, backend, &arg(0).get("commandId").and_then(Value::as_str).unwrap_or_default().to_string(), arg(0).get("worktreePath").and_then(Value::as_str)),
         "docker.run" => run_command(app, backend, &arg(0).get("commandId").and_then(Value::as_str).unwrap_or_default().to_string(), arg(0).get("worktreePath").and_then(Value::as_str)),
         "commands.runCustom" => {
@@ -439,6 +733,60 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
                 .update_entry("workspaces", &id, |entry| entry["gitWorktrees"] = json!(worktrees))
                 .unwrap_or(workspace);
             Ok(json!({ "workspace": updated, "worktreePath": worktree }))
+        }
+
+        "git.cleanupWorktrees" => {
+            let input = arg(0);
+            let id = input.get("workspaceId").and_then(Value::as_str).unwrap_or_default().to_string();
+            let workspace = find_workspace(store, &id)?;
+            let root = workspace.get("rootPath").and_then(Value::as_str).unwrap_or_default().to_string();
+            let mut protect = vec![root.clone()];
+            protect.extend(string_paths(input.get("protectPaths")));
+            let options = crate::git::CleanupOptions {
+                max_age_days: input.get("maxAgeDays").and_then(Value::as_f64).unwrap_or(7.0),
+                now: (now_ms() / 1000) as i64,
+                protect_paths: protect,
+                include_dirty: input.get("includeDirty").and_then(Value::as_bool).unwrap_or(false),
+            };
+            let requested = input.get("worktreePaths").and_then(Value::as_array).map(|paths| string_paths(Some(&Value::Array(paths.clone()))));
+            let progress_app = app.clone();
+            let progress_id = id.clone();
+            let result = crate::git::cleanup_worktrees(&root, options, requested, move |completed, total, removed, errors, active| {
+                let _ = progress_app.emit(
+                    "git:cleanupProgress",
+                    json!({
+                        "workspaceId": progress_id,
+                        "total": total,
+                        "completed": completed,
+                        "removedPaths": removed,
+                        "errors": errors,
+                        "activePaths": active.map(|path| vec![path]).unwrap_or_default()
+                    }),
+                );
+            });
+            let _ = app.emit(
+                "git:cleanupProgress",
+                json!({
+                    "workspaceId": id,
+                    "total": result.removed_paths.len() + result.errors.len(),
+                    "completed": result.removed_paths.len() + result.errors.len(),
+                    "removedPaths": result.removed_paths,
+                    "errors": result.errors,
+                    "activePaths": [],
+                    "finished": true,
+                    "failed": !result.errors.is_empty()
+                }),
+            );
+            let worktrees = crate::git::list_worktrees(&root);
+            let updated = store
+                .update_entry("workspaces", &id, |entry| entry["gitWorktrees"] = json!(worktrees))
+                .unwrap_or(workspace);
+            Ok(json!({
+                "workspace": updated,
+                "removedPaths": result.removed_paths,
+                "skipped": result.skipped.into_iter().map(|(path, reason)| json!({ "path": path, "reason": reason })).collect::<Vec<_>>(),
+                "errors": result.errors
+            }))
         }
 
         // Headless check: the UI reports what it rendered. Off unless asked.
