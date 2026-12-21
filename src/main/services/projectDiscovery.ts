@@ -102,9 +102,14 @@ export async function discoverProjects(rootPath: string, options: ProjectDiscove
     pending = children.flat()
   }
   // Declared packages retain the existing glob behavior, including paths deeper than the scan limit.
+  // The list can come from a stored workspace record, so a package may have been deleted since.
   await mapLimited([...declared].filter((path) => !directories.has(path)), async (path) => {
-    const entries = await readdir(path, { withFileTypes: true })
-    directories.set(path, new Set(entries.filter((entry) => entry.isFile()).map((entry) => entry.name)))
+    try {
+      const entries = await readdir(path, { withFileTypes: true })
+      directories.set(path, new Set(entries.filter((entry) => entry.isFile()).map((entry) => entry.name)))
+    } catch {
+      // Package folder is gone; skip it like the glob would have.
+    }
   })
 
   const manifests = new Map<string, Promise<Record<string, unknown> | null>>()

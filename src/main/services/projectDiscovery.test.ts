@@ -55,6 +55,19 @@ describe('detected project discovery', () => {
     }])
   })
 
+  it('skips declared packages that no longer exist', async () => {
+    const path = await root()
+    await manifest(path, '', { name: 'product', workspaces: ['apps/*'] })
+    await manifest(path, 'apps/web', { name: '@product/web' })
+
+    const projects = await discoverProjects(path, {
+      gitWorktrees: [],
+      // A stored workspace record can list a package that was deleted since.
+      declaredPackages: [join(path, 'apps/web'), join(path, 'apps/gone')]
+    })
+    expect(projects.map((project) => project.relativePath)).toEqual(['', 'apps/web'])
+  })
+
   it('discovers the mixed Node/Python/Docker fixture and preserves declared package IDs', async () => {
     const path = await root()
     await manifest(path, '', { name: 'product', packageManager: 'pnpm@10.0.0', workspaces: ['apps/*'] })
