@@ -142,6 +142,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(unix)]
     fn unix_commands_run_through_a_login_shell() {
         let invocation = invocation("bash", "pnpm install");
         assert!(invocation.shell.ends_with("bash") || invocation.shell.ends_with("sh"));

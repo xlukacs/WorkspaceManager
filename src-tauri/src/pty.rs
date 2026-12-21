@@ -253,6 +253,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn streams_output_and_reports_the_exit_code() {
         let harness = start(&["--norc", "-i"]);
         harness.manager.write("test", "echo round-trip-ok\nexit 3\n").expect("write");
@@ -261,6 +262,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn resize_reaches_the_shell() {
         let harness = start(&["--norc", "-i"]);
         std::thread::sleep(Duration::from_millis(200));
@@ -271,6 +273,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn kill_ends_the_session() {
         let harness = start(&["--norc", "-i"]);
         std::thread::sleep(Duration::from_millis(200));

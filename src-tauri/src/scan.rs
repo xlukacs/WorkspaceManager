@@ -67,12 +67,13 @@ fn join(base: &str, parts: &[&str]) -> String {
 }
 
 fn relative_path(root: &str, path: &str) -> String {
-    let root = root.trim_end_matches(['/', '\\']);
-    let path = path.trim_end_matches(['/', '\\']);
+    // Windows paths mix separators; compare and store them with forward slashes.
+    let root = root.trim_end_matches(['/', '\\']).replace('\\', "/");
+    let path = path.trim_end_matches(['/', '\\']).replace('\\', "/");
     if path == root {
         String::new()
     } else {
-        path.strip_prefix(&format!("{root}/")).unwrap_or(path).replace('\\', "/")
+        path.strip_prefix(&format!("{root}/")).unwrap_or(&path).to_string()
     }
 }
 
@@ -536,6 +537,14 @@ mod tests {
         assert_eq!(project["source"], json!("declared"));
         assert_eq!(project["relativePath"], json!("packages/a/b/c/d/e/web"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn relative_paths_use_forward_slashes_on_every_platform() {
+        assert_eq!(relative_path("/repo", "/repo/apps/web"), "apps/web");
+        assert_eq!(relative_path("C:\\repo", "C:\\repo\\apps\\web"), "apps/web");
+        assert_eq!(relative_path("C:\\repo", "C:\\other"), "C:/other");
+        assert_eq!(relative_path("/repo", "/repo"), "");
     }
 
     #[test]
