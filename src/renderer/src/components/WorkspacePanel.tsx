@@ -231,8 +231,6 @@ export function WorkspacePanel({ workspace }: { workspace: WorkspaceRecord }) {
   const togglePinnedEndpoint = useAppStore((state) => state.togglePinnedEndpoint)
   const rescanWorkspace = useAppStore((state) => state.rescanWorkspace)
   const consoleFullscreen = useAppStore((state) => state.consoleFullscreen)
-  const scriptsPanelOpen = useAppStore((state) => state.scriptsPanelOpen)
-  const toggleScriptsPanel = useAppStore((state) => state.toggleScriptsPanel)
   const activeCheckoutPath = useAppStore((state) => state.getSelectedWorktreePath(workspace.id)) ?? workspace.rootPath
   const hasGit =
     Boolean(workspace.gitSummary) ||
@@ -714,19 +712,10 @@ export function WorkspacePanel({ workspace }: { workspace: WorkspaceRecord }) {
                   Docker
                 </button>
               </div>
-              <button
-                type="button"
-                className="inspector-toggle"
-                aria-expanded={scriptsPanelOpen}
-                aria-label={scriptsPanelOpen ? 'Hide panel' : 'Show panel'}
-                onClick={toggleScriptsPanel}
-              >
-                {scriptsPanelOpen ? 'Hide' : 'Show'}
-              </button>
             </div>
-            {scriptsPanelOpen && (workspaceTab === 'scripts'
+            {workspaceTab === 'scripts'
               ? <CommandPanel workspace={workspace} />
-              : <DockerPanel workspace={workspace} />)}
+              : <DockerPanel workspace={workspace} />}
           </section>
 
           <section className="inspector-card">

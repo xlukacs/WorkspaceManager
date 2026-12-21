@@ -111,7 +111,6 @@ interface AppState {
   consoleTabFilter: UiState['consoleTabFilter']
   toggleConsoleTabFilter: () => void
   consoleFullscreen: boolean
-  scriptsPanelOpen: boolean
   search: string
   commandLists: Record<string, CommandListResponse>
   dockerLists: Record<string, DockerCommandListResponse>
@@ -129,7 +128,6 @@ interface AppState {
   toggleSidebar: () => void
   toggleConsoleFullscreen: () => void
   setConsoleFullscreen: (value: boolean) => void
-  toggleScriptsPanel: () => void
   setSearch: (value: string) => void
   setSelectedGroup: (groupId: string) => void
   toggleGroupCollapsed: (key: string) => void
@@ -332,7 +330,6 @@ export const useAppStore = create<AppState>((set, get) => {
     set((state) => ({ consoleTabFilter: state.consoleTabFilter === 'all' ? 'worktree' : 'all' }))
   },
   consoleFullscreen: false,
-  scriptsPanelOpen: true,
   search: '',
   commandLists: {},
   dockerLists: {},
@@ -418,9 +415,6 @@ export const useAppStore = create<AppState>((set, get) => {
   },
   setConsoleFullscreen(value) {
     set({ consoleFullscreen: value })
-  },
-  toggleScriptsPanel() {
-    set((state) => ({ scriptsPanelOpen: !state.scriptsPanelOpen }))
   },
   clearActionError() {
     set({ lastActionError: null })

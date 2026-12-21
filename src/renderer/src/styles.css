@@ -2382,23 +2382,6 @@ input[type='radio'] {
   color: var(--ink);
 }
 
-.inspector-toggle {
-  align-self: center;
-  height: 26px;
-  min-height: 0;
-  padding: 0 8px;
-  border-color: transparent;
-  background: transparent;
-  color: var(--ink-3);
-  font-size: var(--fs-sm);
-  font-weight: 400;
-}
-
-.inspector-toggle:hover:not(:disabled) {
-  background: var(--raised);
-  color: var(--ink);
-}
-
 .command-panel-shell {
   display: flex;
   flex: 1 1 auto;
