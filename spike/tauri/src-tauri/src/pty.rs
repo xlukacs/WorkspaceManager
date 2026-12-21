@@ -18,7 +18,7 @@ struct PtySession {
 pub struct SpawnOptions<'a> {
     pub id: &'a str,
     pub shell: &'a str,
-    pub args: &'a [&'a str],
+    pub args: Vec<String>,
     pub cwd: &'a str,
     pub cols: u16,
     pub rows: u16,
@@ -127,7 +127,7 @@ mod tests {
         let env = vec![("TERM".to_string(), "xterm-256color".to_string()), ("PS1".to_string(), "$ ".to_string())];
         manager
             .spawn(
-                SpawnOptions { id, shell: "bash", args, cwd: "/tmp", cols: 80, rows: 24, env: &env },
+                SpawnOptions { id, shell: "bash", args: args.iter().map(|arg| arg.to_string()).collect(), cwd: "/tmp", cols: 80, rows: 24, env: &env },
                 Arc::new(move |_id, chunk| collected.lock().unwrap().push_str(chunk)),
                 Arc::new(move |_id, code| {
                     let _ = exit_tx.send(code);

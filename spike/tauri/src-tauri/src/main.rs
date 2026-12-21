@@ -1,53 +1,35 @@
+mod ipc;
 mod pty;
+mod store;
 
+use ipc::Backend;
 use pty::PtyManager;
-use serde::Serialize;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use serde_json::Value;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
+use store::Store;
+use tauri::{AppHandle, State};
 
-#[derive(Clone, Serialize)]
-struct PtyOutput {
-    id: String,
-    chunk: String,
-}
-
-#[derive(Clone, Serialize)]
-struct PtyExit {
-    id: String,
-    code: i32,
+#[tauri::command]
+fn ipc(app: AppHandle, backend: State<'_, Backend>, channel: String, args: Option<Vec<Value>>) -> Result<Value, String> {
+    ipc::dispatch(&app, &backend, &channel, &args.unwrap_or_default())
 }
 
 #[tauri::command]
-fn pty_spawn(
-    app: AppHandle,
-    manager: State<'_, PtyManager>,
-    shell: String,
-    cwd: String,
-    cols: u16,
-    rows: u16,
-    env: Option<HashMap<String, String>>,
-) -> Result<String, String> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let id = format!("pty-{}", COUNTER.fetch_add(1, Ordering::Relaxed));
-    let env: Vec<(String, String)> = env.unwrap_or_default().into_iter().collect();
-
+fn pty_spawn(app: AppHandle, manager: State<'_, PtyManager>, id: String, shell: String, cwd: String, cols: u16, rows: u16) -> Result<(), String> {
+    use tauri::Emitter;
+    let env: Vec<(String, String)> = vec![("TERM".into(), "xterm-256color".into())];
     let output_app = app.clone();
-    let on_output = Arc::new(move |id: &str, chunk: &str| {
-        let _ = output_app.emit("pty://output", PtyOutput { id: id.to_string(), chunk: chunk.to_string() });
-    });
     let exit_app = app.clone();
-    let on_exit = Arc::new(move |id: &str, code: i32| {
-        let _ = exit_app.emit("pty://exit", PtyExit { id: id.to_string(), code });
-    });
-
     manager.spawn(
-        pty::SpawnOptions { id: &id, shell: &shell, args: &["--norc", "-i"], cwd: &cwd, cols, rows, env: &env },
-        on_output,
-        on_exit,
-    )?;
-    Ok(id)
+        pty::SpawnOptions { id: &id, shell: &shell, args: vec!["--norc".into(), "-i".into()], cwd: &cwd, cols, rows, env: &env },
+        Arc::new(move |id: &str, chunk: &str| {
+            let _ = output_app.emit("pty://output", serde_json::json!({ "id": id, "chunk": chunk }));
+        }),
+        Arc::new(move |id: &str, code: i32| {
+            let _ = exit_app.emit("pty://exit", serde_json::json!({ "id": id, "code": code }));
+        }),
+    )
+    .map(|_| ())
 }
 
 #[tauri::command]
@@ -66,9 +48,10 @@ fn pty_kill(manager: State<'_, PtyManager>, id: String) -> Result<(), String> {
 }
 
 fn main() {
+    let backend = Backend { store: Store::load().expect("load workspace store"), pty: PtyManager::default() };
     tauri::Builder::default()
-        .manage(PtyManager::default())
-        .invoke_handler(tauri::generate_handler![pty_spawn, pty_write, pty_resize, pty_kill])
+        .manage(backend)
+        .invoke_handler(tauri::generate_handler![ipc, pty_spawn, pty_write, pty_resize, pty_kill])
         .run(tauri::generate_context!())
         .expect("error while running the spike app");
 }
