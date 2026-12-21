@@ -51,12 +51,12 @@ describe('agent store loading', () => {
       env: { WORKSPACE_MANAGER_STORE: '/env/workspace-manager.json', XDG_CONFIG_HOME: '/xdg' },
       home: '/home/dev'
     })
+    const xdg = (name: string) => join('/xdg', name, 'workspace-manager.json')
     expect(paths[0]).toBe('/explicit/workspace-manager.json')
     expect(paths[1]).toBe('/env/workspace-manager.json')
-    expect(paths).toContain('/xdg/workspace-manager/workspace-manager.json')
-    expect(paths).toContain('/xdg/Workspace Manager/workspace-manager.json')
-    expect(paths.indexOf('/xdg/workspace-manager/workspace-manager.json'))
-      .toBeLessThan(paths.indexOf('/xdg/Workspace Manager/workspace-manager.json'))
+    expect(paths).toContain(xdg('workspace-manager'))
+    expect(paths).toContain(xdg('Workspace Manager'))
+    expect(paths.indexOf(xdg('workspace-manager'))).toBeLessThan(paths.indexOf(xdg('Workspace Manager')))
   })
 
   it('loads and normalizes workspaces from the store file', async () => {

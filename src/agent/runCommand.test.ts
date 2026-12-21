@@ -70,12 +70,14 @@ describe('agent command execution', () => {
     expect(result.steps[0]?.output).toBe('')
   })
 
-  it('reports a shell killed by a signal as a failure', async () => {
+  // POSIX shell semantics: on Windows the CLI runs commands through PowerShell.
+  it.runIf(process.platform !== 'win32')('reports a shell killed by a signal as a failure', async () => {
     const result = await executeRunPlan(plan('/tmp', 'kill -KILL $$'), { preferredShell: 'bash', timeoutMs: 5000 })
     expect(result.exitCode).toBe(137)
   })
 
-  it('captures output written right before the shell exits', async () => {
+  // POSIX shell semantics: on Windows the CLI runs commands through PowerShell.
+  it.runIf(process.platform !== 'win32')('captures output written right before the shell exits', async () => {
     const result = await executeRunPlan(plan('/tmp', 'seq 1 20000'), { preferredShell: 'bash', timeoutMs: 10000 })
     expect(result.exitCode).toBe(0)
     const output = result.steps[0]?.output ?? ''
@@ -83,7 +85,8 @@ describe('agent command execution', () => {
     expect(output.trimEnd().endsWith('\n20000')).toBe(true)
   })
 
-  it('does not wait for background processes that keep the output pipe open', async () => {
+  // POSIX shell semantics: on Windows the CLI runs commands through PowerShell.
+  it.runIf(process.platform !== 'win32')('does not wait for background processes that keep the output pipe open', async () => {
     const started = Date.now()
     const result = await executeRunPlan(plan('/tmp', 'echo started; (sleep 3 &)'), { preferredShell: 'bash', timeoutMs: 10000 })
     expect(result.exitCode).toBe(0)

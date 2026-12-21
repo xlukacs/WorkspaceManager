@@ -31,11 +31,14 @@ describe('CLI Debian package layout', () => {
       expect(launcher).toContain('/usr/lib/workspace-manager-cli/index.js')
       const unit = await readFile(join(staging, 'usr/lib/systemd/user/workspace-manager-mcp.service'), 'utf8')
       expect(unit).toContain('--port 3847')
-      const mode = async (path: string) => (await stat(join(staging, path))).mode & 0o777
-      expect(await mode('usr/bin/wsm')).toBe(0o755)
-      expect(await mode('usr/lib/workspace-manager-cli/package.json')).toBe(0o644)
-      expect(await mode('usr/lib/systemd/user/workspace-manager-mcp.service')).toBe(0o644)
-      expect(await mode('usr/share/doc/workspace-manager-cli')).toBe(0o755)
+      // Windows has no Unix file modes; the Debian package is only built on Unix.
+      if (process.platform !== 'win32') {
+        const mode = async (path: string) => (await stat(join(staging, path))).mode & 0o777
+        expect(await mode('usr/bin/wsm')).toBe(0o755)
+        expect(await mode('usr/lib/workspace-manager-cli/package.json')).toBe(0o644)
+        expect(await mode('usr/lib/systemd/user/workspace-manager-mcp.service')).toBe(0o644)
+        expect(await mode('usr/share/doc/workspace-manager-cli')).toBe(0o755)
+      }
     } finally {
       await rm(root, { recursive: true, force: true })
     }
