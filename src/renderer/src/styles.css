@@ -131,6 +131,11 @@ kbd {
   background: var(--rule-strong) padding-box;
 }
 
+::-webkit-scrollbar-thumb:hover {
+  /* Keep the same size and color on hover. */
+  background: var(--rule-strong) padding-box;
+}
+
 ::-webkit-scrollbar-track {
   background: transparent;
 }
@@ -1708,7 +1713,7 @@ input[type='radio'] {
 /* Main grid */
 .workspace-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 300px;
+  grid-template-columns: minmax(0, 1fr) 340px;
   min-height: 0;
 }
 
@@ -2404,7 +2409,9 @@ input[type='radio'] {
 .command-panel-content {
   flex: 1 1 auto;
   min-height: 0;
-  overflow-y: auto;
+  /* Always reserve the scrollbar: it must not appear or grow on hover. */
+  overflow-y: scroll;
+  scrollbar-gutter: stable;
   padding: 10px 8px 16px;
 }
 
@@ -3639,7 +3646,7 @@ input[type='radio'] {
 
 @media (max-width: 1180px) {
   .workspace-grid {
-    grid-template-columns: minmax(0, 1fr) 270px;
+    grid-template-columns: minmax(0, 1fr) 300px;
   }
 }
 
