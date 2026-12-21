@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 
 pub struct Backend {
-    pub store: Store,
+    pub store: Arc<Store>,
     pub pty: PtyManager,
 }
 
@@ -65,6 +65,81 @@ fn terminal_sessions(store: &Store) -> Vec<Value> {
         .collect()
 }
 
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or_default()
+}
+
+/// Spawn a command line in a session's pty and keep the stored session in sync:
+/// output is appended to its buffer, and the exit code and status are recorded.
+fn spawn_session(
+    app: &AppHandle,
+    backend: &Backend,
+    session_id: &str,
+    shell_line: &str,
+    cwd: &str,
+    python: Option<&Value>,
+) -> Result<(), String> {
+    let mut env: Vec<(String, String)> = vec![("TERM".into(), "xterm-256color".into())];
+    if let Some(python) = python {
+        let scripts = python.get("scriptsPath").and_then(Value::as_str).unwrap_or_default();
+        let current = std::env::var("PATH").unwrap_or_default();
+        env.push(("PATH".into(), format!("{scripts}:{current}")));
+        if let Some(root) = python.get("rootPath").and_then(Value::as_str) {
+            env.push(("VIRTUAL_ENV".into(), root.to_string()));
+        }
+    }
+
+    let output_app = app.clone();
+    let output_store = Arc::clone(&backend.store);
+    let output_id = session_id.to_string();
+    let exit_app = app.clone();
+    let exit_store = Arc::clone(&backend.store);
+    let exit_id = session_id.to_string();
+
+    backend.pty.spawn(
+        crate::pty::SpawnOptions {
+            id: session_id,
+            shell: "bash",
+            args: vec!["-lc".into(), shell_line.to_string()],
+            cwd,
+            cols: 120,
+            rows: 30,
+            env: &env,
+        },
+        Arc::new(move |_id: &str, chunk: &str| {
+            let _ = output_store.update_entry("terminals", &output_id, |entry| {
+                entry["buffer"] = json!(format!(
+                    "{}{}",
+                    entry.get("buffer").and_then(Value::as_str).unwrap_or_default(),
+                    chunk
+                ));
+                entry["updatedAt"] = json!(now_ms() as u64);
+            });
+            let _ = output_app.emit(
+                "terminals:output",
+                TerminalOutput { session_id: output_id.clone(), chunk: chunk.to_string() },
+            );
+        }),
+        Arc::new(move |_id: &str, code: i32| {
+            let _ = exit_store.update_entry("terminals", &exit_id, |entry| {
+                entry["status"] = json!(if code == 0 { "exited" } else { "failed" });
+                entry["exitCode"] = json!(code);
+                entry["updatedAt"] = json!(now_ms() as u64);
+            });
+            let _ = exit_app.emit("terminals:exit", TerminalExit { session_id: exit_id.clone(), exit_code: code });
+        }),
+    )?;
+
+    let _ = backend.store.update_entry("terminals", session_id, |entry| {
+        entry["status"] = json!("running");
+        entry["exitCode"] = Value::Null;
+    });
+    Ok(())
+}
+
 fn start_terminal(app: &AppHandle, backend: &Backend, session_id: &str) -> Result<Value, String> {
     let session = backend
         .store
@@ -74,39 +149,64 @@ fn start_terminal(app: &AppHandle, backend: &Backend, session_id: &str) -> Resul
         .ok_or_else(|| format!("Unknown terminal: {session_id}"))?;
     let shell_line = session.get("shellLine").and_then(Value::as_str).unwrap_or_default().to_string();
     let cwd = session.get("cwd").and_then(Value::as_str).unwrap_or("/").to_string();
-    let env: Vec<(String, String)> = vec![("TERM".into(), "xterm-256color".into())];
-
-    let output_app = app.clone();
-    let exit_app = app.clone();
-    let exit_id = session_id.to_string();
-    backend.pty.spawn(
-        crate::pty::SpawnOptions {
-            id: session_id,
-            shell: "bash",
-            args: vec!["-lc".into(), shell_line],
-            cwd: &cwd,
-            cols: 120,
-            rows: 30,
-            env: &env,
-        },
-        Arc::new(move |id: &str, chunk: &str| {
-            let _ = output_app.emit(
-                "terminals:output",
-                TerminalOutput { session_id: id.to_string(), chunk: chunk.to_string() },
-            );
-        }),
-        Arc::new(move |_id: &str, code: i32| {
-            let _ = exit_app.emit("terminals:exit", TerminalExit { session_id: exit_id.clone(), exit_code: code });
-        }),
-    )?;
-
+    let python = session.get("pythonEnvironment").filter(|value| !value.is_null()).cloned();
+    spawn_session(app, backend, session_id, &shell_line, &cwd, python.as_ref())?;
     Ok(backend
         .store
-        .update_entry("terminals", session_id, |entry| {
-            entry["status"] = json!("running");
-            entry["exitCode"] = Value::Null;
-        })
+        .array("terminals")
+        .into_iter()
+        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(session_id))
         .unwrap_or(session))
+}
+
+/// commands.run / commands.runCustom / docker.run: resolve the plan, create a
+/// console session and start its first step.
+fn run_command(app: &AppHandle, backend: &Backend, command_id: &str, worktree: Option<&str>) -> Result<Value, String> {
+    let workspace_id = command_id.split("::").next().unwrap_or_default();
+    let workspace = backend
+        .store
+        .array("workspaces")
+        .into_iter()
+        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(workspace_id))
+        .ok_or_else(|| format!("Unknown command: {command_id}"))?;
+    let plan = crate::commands::resolve_run_plan(&workspace, command_id, worktree)?
+        .ok_or_else(|| format!("Unable to resolve command: {command_id}"))?;
+    if plan.get("kind").and_then(Value::as_str) == Some("chain") {
+        return Err("Command chains are not ported to the Tauri spike yet.".to_string());
+    }
+    let step = plan.get("steps").and_then(Value::as_array).and_then(|steps| steps.first()).cloned().unwrap_or(Value::Null);
+    let created = now_ms() as u64;
+    let session_id = format!("tauri-session-{created}-{}", created % 10_000);
+    let session = json!({
+        "id": session_id,
+        "projectId": null,
+        "workspaceId": workspace_id,
+        "commandId": command_id,
+        "title": plan.get("title").cloned().unwrap_or(Value::Null),
+        "pinned": false,
+        "workspacePaused": false,
+        "worktreePath": worktree,
+        "cwd": step.get("cwd").cloned().unwrap_or(Value::Null),
+        "shellLine": step.get("shellLine").cloned().unwrap_or(Value::Null),
+        "pythonEnvironment": step.get("pythonEnvironment").cloned().unwrap_or(Value::Null),
+        "status": "running",
+        "createdAt": created,
+        "updatedAt": created,
+        "exitCode": null,
+        "buffer": "",
+        "restorable": true
+    });
+    backend.store.push_entry("terminals", session.clone());
+    let python = session.get("pythonEnvironment").filter(|value| !value.is_null()).cloned();
+    spawn_session(
+        app,
+        backend,
+        &session_id,
+        session.get("shellLine").and_then(Value::as_str).unwrap_or_default(),
+        session.get("cwd").and_then(Value::as_str).unwrap_or("/"),
+        python.as_ref(),
+    )?;
+    Ok(session)
 }
 
 pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value]) -> Result<Value, String> {
@@ -173,7 +273,24 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
                 .unwrap_or(Value::Null);
             Ok(crate::commands::list_docker(&workspace))
         }
-        "git.getSummary" => Ok(Value::Null),
+        "git.getSummary" => {
+            let id = arg_str(0);
+            let Some(workspace) = store
+                .array("workspaces")
+                .into_iter()
+                .find(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str()))
+            else {
+                return Ok(Value::Null);
+            };
+            let root = workspace.get("rootPath").and_then(Value::as_str).unwrap_or_default().to_string();
+            match crate::git::summary(&root) {
+                Some(summary) => {
+                    let _ = store.update_entry("workspaces", &id, |entry| entry["gitSummary"] = summary.clone());
+                    Ok(summary)
+                }
+                None => Ok(Value::Null),
+            }
+        }
         "links.list" => Ok(store
             .array("workspaces")
             .into_iter()
@@ -193,6 +310,17 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
             Ok(Value::Null)
         }
         "terminals.restart" => start_terminal(app, backend, &arg_str(0)),
+        "commands.run" => run_command(app, backend, &arg(0).get("commandId").and_then(Value::as_str).unwrap_or_default().to_string(), arg(0).get("worktreePath").and_then(Value::as_str)),
+        "docker.run" => run_command(app, backend, &arg(0).get("commandId").and_then(Value::as_str).unwrap_or_default().to_string(), arg(0).get("worktreePath").and_then(Value::as_str)),
+        "commands.runCustom" => {
+            let input = arg(0);
+            let id = format!(
+                "{}::run-action::{}",
+                input.get("workspaceId").and_then(Value::as_str).unwrap_or_default(),
+                input.get("actionId").and_then(Value::as_str).unwrap_or_default()
+            );
+            run_command(app, backend, &id, input.get("worktreePath").and_then(Value::as_str))
+        }
         "terminals.stop" => {
             let id = arg_str(0);
             let _ = backend.pty.kill(&id);

@@ -105,7 +105,7 @@ impl Index {
     }
 }
 
-fn command_index(workspace: &Value) -> Index {
+fn command_index(workspace: &Value, checkout: &str) -> Index {
     let root_path = field(workspace, "rootPath");
     let workspace_id = field(workspace, "id");
     let favorites = string_list(workspace.get("favoriteCommandIds"));
@@ -115,7 +115,7 @@ fn command_index(workspace: &Value) -> Index {
     for project in &projects {
         let is_root = field(project, "id") == "root";
         let prefix = if is_root { workspace_id.to_string() } else { format!("{workspace_id}::{}", field(project, "id")) };
-        let cwd = join_paths(root_path, &[field(project, "relativePath")]);
+        let cwd = join_paths(checkout, &[field(project, "relativePath")]);
         let capabilities = string_list(project.get("capabilities"));
         let scripts = project.get("scripts").and_then(Value::as_object).cloned().unwrap_or_default();
         let package_manager = project.get("packageManager").and_then(Value::as_str).unwrap_or("unknown");
@@ -244,7 +244,7 @@ pub fn list_commands(workspace: &Value) -> Value {
     if workspace.is_null() {
         return json!({ "favorites": [], "groups": [] });
     }
-    let index = command_index(workspace);
+    let index = command_index(workspace, &field(workspace, "rootPath").to_string());
     let chains = workspace.get("commandChains").and_then(Value::as_object).cloned().unwrap_or_default();
     let commands: Vec<Value> = index
         .commands
@@ -339,6 +339,197 @@ pub fn list_docker(workspace: &Value) -> Value {
 #[allow(dead_code)]
 fn exists(path: &str) -> bool {
     fs::metadata(path).is_ok()
+}
+
+// ---- run plans (resolveRunPlan) ----
+
+fn workspace_worktrees(workspace: &Value) -> Vec<Value> {
+    let list: Vec<Value> = workspace
+        .get("gitWorktrees")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|worktree| !worktree.get("isBare").and_then(Value::as_bool).unwrap_or(false))
+        .collect();
+    if !list.is_empty() {
+        return list;
+    }
+    json!([{
+        "path": field(workspace, "rootPath"),
+        "branch": workspace.pointer("/gitSummary/branch").cloned().unwrap_or(Value::Null),
+        "isMain": true,
+        "isMissing": false
+    }])
+    .as_array()
+    .cloned()
+    .unwrap()
+}
+
+/// resolveRunWorktreePath: main checkout by default, else a known, present worktree.
+pub fn resolve_worktree_path(workspace: &Value, worktree: Option<&str>) -> Result<String, String> {
+    let worktrees = workspace_worktrees(workspace);
+    let main = worktrees
+        .iter()
+        .find(|worktree| worktree.get("isMain").and_then(Value::as_bool).unwrap_or(false))
+        .or_else(|| worktrees.first())
+        .map(|worktree| field(worktree, "path").to_string())
+        .unwrap_or_else(|| field(workspace, "rootPath").to_string());
+
+    let query = worktree.unwrap_or_default().trim();
+    if query.is_empty() {
+        return Ok(main);
+    }
+    let target = normalize_compare_path(query);
+    let found = worktrees
+        .iter()
+        .find(|worktree| normalize_compare_path(field(worktree, "path")) == target)
+        .or_else(|| worktrees.iter().find(|worktree| field(worktree, "branch") == query));
+    let Some(found) = found else {
+        return Err(format!("Unknown worktree \"{query}\"."));
+    };
+    if found.get("isMissing").and_then(Value::as_bool).unwrap_or(false) {
+        return Err(format!("Worktree \"{query}\" is missing on disk."));
+    }
+    let path = field(found, "path").to_string();
+    if !exists(&path) {
+        return Err(format!("Worktree \"{query}\" is missing on disk."));
+    }
+    Ok(path)
+}
+
+fn project_python_environment(workspace: &Value, project: &Value, checkout: &str, windows: bool) -> Option<Value> {
+    let venv = project.pointer("/python/venvRelativePath")?.as_str()?;
+    let root = join_paths(checkout, &[field(project, "relativePath"), venv]);
+    let scripts = join_paths(&root, &[if windows { "Scripts" } else { "bin" }]);
+    Some(json!({
+        "id": format!("{}::{}::venv", field(workspace, "id"), field(project, "id")),
+        "name": venv.rsplit(['/', '\\']).next().unwrap_or(venv),
+        "kind": "venv",
+        "rootPath": root,
+        "scriptsPath": scripts,
+        "pythonPath": join_paths(&scripts, &[if windows { "python.exe" } else { "python" }])
+    }))
+}
+
+fn expand(index: &Index, chains: &Map<String, Value>, id: &str) -> Result<Vec<Value>, String> {
+    fn visit(
+        index: &Index,
+        chains: &Map<String, Value>,
+        id: &str,
+        visiting: &mut Vec<String>,
+        seen: &mut Vec<String>,
+        ordered: &mut Vec<Value>,
+    ) -> Result<(), String> {
+        if visiting.iter().any(|entry| entry == id) {
+            return Err("Command prerequisite cycle detected.".to_string());
+        }
+        if seen.iter().any(|entry| entry == id) {
+            return Ok(());
+        }
+        let command = index.get(id).ok_or_else(|| format!("Unknown prerequisite command: {id}"))?;
+        visiting.push(id.to_string());
+        for prerequisite in string_list(chains.get(id)) {
+            visit(index, chains, &prerequisite, visiting, seen, ordered)?;
+        }
+        visiting.pop();
+        seen.push(id.to_string());
+        ordered.push(command.clone());
+        Ok(())
+    }
+    let mut ordered = Vec::new();
+    visit(index, chains, id, &mut Vec::new(), &mut Vec::new(), &mut ordered)?;
+    Ok(ordered)
+}
+
+/// resolveRunPlan: the shell steps for a command, expanding prerequisite chains.
+pub fn resolve_run_plan(workspace: &Value, command_id: &str, worktree: Option<&str>) -> Result<Option<Value>, String> {
+    let checkout = resolve_worktree_path(workspace, worktree)?;
+    let index = command_index(workspace, &checkout);
+    let Some(target) = index.get(command_id) else {
+        return Ok(None);
+    };
+    let chains = workspace.get("commandChains").and_then(Value::as_object).cloned().unwrap_or_default();
+    let ordered = expand(&index, &chains, command_id)?;
+    let projects = workspace.get("projects").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut environments: HashMap<String, Value> = HashMap::new();
+    let mut steps: Vec<Value> = Vec::new();
+
+    for command in &ordered {
+        let project_id = field(command, "projectId");
+        let project = projects
+            .iter()
+            .find(|project| field(project, "id") == project_id)
+            .or_else(|| projects.iter().find(|project| field(project, "id") == "root"))
+            .or_else(|| projects.first())
+            .cloned()
+            .ok_or_else(|| format!("Project not found for command: {}", field(command, "id")))?;
+        let cwd = join_paths(&checkout, &[field(&project, "relativePath")]);
+        if worktree.is_some_and(|value| !value.trim().is_empty()) && !Path::new(&cwd).is_dir() {
+            return Err(format!("Project folder \"{}\" is missing in checkout: {checkout}", field(&project, "relativePath")));
+        }
+        let environment = project_python_environment(workspace, &project, &checkout, cfg!(windows))
+            .or_else(|| environments.get(&project_id.to_string()).cloned());
+        let execution = |shell_line: &str, python: Option<Value>| {
+            json!({
+                "commandId": field(command, "id"),
+                "title": field(command, "title"),
+                "cwd": cwd,
+                "shellLine": shell_line,
+                "pythonEnvironment": python
+            })
+        };
+
+        let synthetic = command.get("synthetic").and_then(Value::as_str);
+        if synthetic == Some("python-install") {
+            let venv = project.pointer("/python/venvRelativePath").and_then(Value::as_str).unwrap_or(".venv");
+            let python = project_python_environment(
+                workspace,
+                &json!({ "id": field(&project, "id"), "relativePath": field(&project, "relativePath"),
+                         "python": { "venvRelativePath": venv } }),
+                &checkout,
+                cfg!(windows),
+            );
+            if let Some(python) = python {
+                environments.insert(project_id.to_string(), python.clone());
+                let install = execution(&python_install_line(workspace, &project, project.pointer("/python/installSource").and_then(Value::as_str)), Some(python.clone()));
+                if exists(field(&python, "pythonPath")) {
+                    steps.push(install);
+                } else {
+                    let mut create = execution(&format!("{} -m venv {}", if cfg!(windows) { "py -3" } else { "python3" }, quoted(venv)), None);
+                    create["commandId"] = json!(format!("{}::create-env", field(command, "id")));
+                    create["title"] = json!("Create .venv");
+                    steps.push(create);
+                    steps.push(install);
+                }
+                continue;
+            }
+        }
+        if field(command, "kind") != "script" || synthetic == Some("node-install") {
+            steps.push(execution(field(command, "script"), environment));
+            continue;
+        }
+        let manager = match field(&project, "packageManager") {
+            "unknown" | "" => "npm",
+            other => other,
+        };
+        steps.push(execution(&format!("{manager} run {}", field(command, "name")), environment));
+    }
+
+    let shell_line = if ordered.len() > 1 {
+        steps.iter().map(|step| field(step, "title").to_string()).collect::<Vec<_>>().join(" -> ")
+    } else if steps.len() > 1 {
+        field(target, "script").to_string()
+    } else {
+        steps.first().map(|step| field(step, "shellLine").to_string()).unwrap_or_default()
+    };
+    Ok(Some(json!({
+        "kind": if steps.len() > 1 { "chain" } else { "single" },
+        "commandId": command_id,
+        "title": field(target, "title"),
+        "shellLine": shell_line,
+        "steps": steps
+    })))
 }
 
 #[cfg(test)]

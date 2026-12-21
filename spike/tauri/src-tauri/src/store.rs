@@ -84,4 +84,13 @@ impl Store {
             entries.retain(|entry| entry.get("id").and_then(Value::as_str) != Some(id));
         }
     }
+
+    pub fn push_entry(&self, key: &str, value: Value) {
+        let mut state = self.state.lock().unwrap();
+        let Some(object) = state.as_object_mut() else { return };
+        let entries = object.entry(key.to_string()).or_insert_with(|| json!([]));
+        if let Some(entries) = entries.as_array_mut() {
+            entries.insert(0, value);
+        }
+    }
 }

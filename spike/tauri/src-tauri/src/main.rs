@@ -1,4 +1,5 @@
 mod commands;
+mod git;
 mod ipc;
 mod pty;
 mod store;
@@ -49,10 +50,24 @@ fn pty_kill(manager: State<'_, PtyManager>, id: String) -> Result<(), String> {
 }
 
 fn main() {
-    let backend = Backend { store: Store::load().expect("load workspace store"), pty: PtyManager::default() };
+    let backend = Backend { store: Arc::new(Store::load().expect("load workspace store")), pty: PtyManager::default() };
     tauri::Builder::default()
         .manage(backend)
         .invoke_handler(tauri::generate_handler![ipc, pty_spawn, pty_write, pty_resize, pty_kill])
+        .setup(|app| {
+            // Automation hook: run JS in the window after it loads.
+            if let Ok(script) = std::env::var("WSM_SPIKE_EVAL") {
+                use tauri::Manager;
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(4));
+                    if let Some(window) = handle.get_webview_window("main") {
+                        let _ = window.eval(&script);
+                    }
+                });
+            }
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("error while running the spike app");
 }

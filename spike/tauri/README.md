@@ -13,9 +13,11 @@ full app still lives in `src/`.
 - `src-tauri/src/store.rs`: reads the same `workspace-manager.json` the
   Electron app uses. It never writes to disk; edits live in memory, so the
   spike cannot corrupt real app data.
-- `src-tauri/src/commands.ts`: Rust port of `commandIndex` and
-  `listWorkspaceCommands` (`workspaceCommands.ts`), powering the Scripts and
-  Docker panels.
+- `src-tauri/src/commands.rs`: Rust port of `commandIndex`,
+  `listWorkspaceCommands` and `resolveRunPlan` (`workspaceCommands.ts`),
+  powering the Scripts and Docker panels and running their commands.
+- `src-tauri/src/git.rs`: Rust port of the read-only git summary
+  (`git.ts`).
 - `src-tauri/src/ipc.rs`: one `ipc` command that mirrors Electron's
   `ipcMain.handle` channel names 1:1 (`settings.get`, `workspaces.list`,
   `terminals.restore`, ...). Channels are ported one at a time; unported ones
@@ -62,6 +64,10 @@ cd spike/tauri/src-tauri && cargo test
 WSM_SPIKE_REPORT=1 cargo run --release
 ```
 
+Diagnostics for headless checks: `WSM_SPIKE_REPORT=1` prints what the UI
+rendered, and `WSM_SPIKE_EVAL=<js>` runs a snippet in the window after it
+loads (used to click/run commands automatically).
+
 Linux prerequisites (Ubuntu/Debian):
 `libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev libxdo-dev libssl-dev build-essential pkg-config`.
 Windows uses WebView2 (preinstalled on Windows 11) and the MSVC toolchain.
@@ -76,6 +82,10 @@ Windows uses WebView2 (preinstalled on Windows 11) and the MSVC toolchain.
   and Docker panels populated by the Rust command index.
 - The Rust command index matches the TypeScript original on a shared fixture:
   same favorites, group order, command ids, and deep-equal command objects.
+- Running a script end to end: `commands.run` resolves the plan, spawns the
+  pty, streams output into the session buffer, and records the exit code
+  (checked with the `WSM_SPIKE_EVAL` automation hook: `pnpm install` ran,
+  status exited, exit 0, 782 chars captured).
 - The binary is ~8 MB stripped vs 241 MB for Electron.
 
 ## What is not proven
@@ -88,8 +98,9 @@ Windows uses WebView2 (preinstalled on Windows 11) and the MSVC toolchain.
   nothing ran on WKWebView.
 - **Cold start**: no numbers yet.
 - **Ported surface**: reads work (settings, ui, groups, workspaces, terminals,
-  links, migration notes) and command/docker discovery is ported; git, import
-  and most writes are not ported and return an error.
+  links, migration notes), command/docker discovery and single-step runs are
+  ported, and the git summary is ported. Command chains, git worktree
+  mutations, import and most writes are not ported and return an error.
 - Packaged installers, signing, updater, macOS polish.
 
 ## Next steps if this is pursued
