@@ -32,7 +32,9 @@ fn renumber(items: Vec<Value>) -> Vec<Value> {
         .into_iter()
         .enumerate()
         .map(|(index, mut item)| {
-            item["order"] = json!(index);
+            if let Some(object) = item.as_object_mut() {
+                object.insert("order".to_string(), json!(index));
+            }
             item
         })
         .collect()
@@ -53,7 +55,9 @@ pub fn move_workspace(workspaces: Vec<Value>, workspace_id: &str, group_id: Opti
 
     let mut target: Vec<Value> = workspaces_in_group(&workspaces, group_id).into_iter().filter(|workspace| id_of(workspace) != workspace_id).collect();
     let index = index.min(target.len());
-    moving["groupId"] = target_group.clone();
+    if let Some(object) = moving.as_object_mut() {
+        object.insert("groupId".to_string(), target_group.clone());
+    }
     target.insert(index, moving);
 
     let mut updates: HashMap<String, Value> = renumber(target).into_iter().map(|workspace| (id_of(&workspace), workspace)).collect();
@@ -76,8 +80,10 @@ pub fn ungroup_workspaces(workspaces: Vec<Value>, group_id: &str) -> Vec<Value> 
         .into_iter()
         .enumerate()
         .map(|(index, mut workspace)| {
-            workspace["groupId"] = Value::Null;
-            workspace["order"] = json!(ungrouped + index);
+            if let Some(object) = workspace.as_object_mut() {
+                object.insert("groupId".to_string(), Value::Null);
+                object.insert("order".to_string(), json!(ungrouped + index));
+            }
             (id_of(&workspace), workspace)
         })
         .collect();
@@ -109,7 +115,9 @@ pub fn reorder_groups(groups: Vec<Value>, ids: &[String]) -> Vec<Value> {
         .chain(sort_by_order(rest))
         .enumerate()
         .map(|(index, mut group)| {
-            group["order"] = json!(index);
+            if let Some(object) = group.as_object_mut() {
+                object.insert("order".to_string(), json!(index));
+            }
             group
         })
         .collect()

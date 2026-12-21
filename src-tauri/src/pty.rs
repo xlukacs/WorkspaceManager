@@ -11,9 +11,13 @@ pub type ExitHandler = Arc<dyn Fn(&str, i32) + Send + Sync>;
 
 struct PtySession {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    /// Shared so a write never holds the sessions lock while the child may
+    /// stop reading (which would block kill/resize/shutdown too).
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     pid: u32,
+    /// Identifies this spawn: the exit thread only removes its own session.
+    generation: u64,
 }
 
 /// Stop the whole process tree, not just the shell. A dev server's children
@@ -55,6 +59,7 @@ pub struct SpawnOptions<'a> {
 #[derive(Clone, Default)]
 pub struct PtyManager {
     sessions: Arc<Mutex<HashMap<String, PtySession>>>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl PtyManager {
@@ -87,12 +92,15 @@ impl PtyManager {
         drop(pair.slave);
 
         let mut reader = pair.master.try_clone_reader().map_err(|error| error.to_string())?;
-        let writer = pair.master.take_writer().map_err(|error| error.to_string())?;
+        let writer = Arc::new(Mutex::new(pair.master.take_writer().map_err(|error| error.to_string())?));
         let killer = child.clone_killer();
         let id = options.id.to_string();
+        let generation = self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        self.sessions.lock().unwrap().insert(id.clone(), PtySession { master: pair.master, writer, killer, pid });
+        self.sessions.lock().unwrap().insert(id.clone(), PtySession { master: pair.master, writer, killer, pid, generation });
 
+        let sessions = Arc::clone(&self.sessions);
+        let cleanup_id = id.clone();
         std::thread::spawn(move || {
             let mut buffer = [0u8; 8192];
             loop {
@@ -103,6 +111,12 @@ impl PtyManager {
                 }
             }
             let code = child.wait().map(|status| status.exit_code() as i32).unwrap_or(-1);
+            // Forget the session so a later kill can never signal a recycled pid.
+            if let Ok(mut sessions) = sessions.lock() {
+                if sessions.get(&cleanup_id).map(|session| session.generation) == Some(generation) {
+                    sessions.remove(&cleanup_id);
+                }
+            }
             on_exit(&id, code);
         });
 
@@ -110,10 +124,15 @@ impl PtyManager {
     }
 
     pub fn write(&self, id: &str, data: &str) -> Result<(), String> {
-        let mut sessions = self.sessions.lock().unwrap();
-        let session = sessions.get_mut(id).ok_or_else(|| format!("Unknown pty: {id}"))?;
-        session.writer.write_all(data.as_bytes()).map_err(|error| error.to_string())?;
-        session.writer.flush().map_err(|error| error.to_string())
+        // Look the writer up, then release the sessions lock before the
+        // blocking IO so kill/resize stay responsive.
+        let writer = {
+            let sessions = self.sessions.lock().unwrap();
+            Arc::clone(&sessions.get(id).ok_or_else(|| format!("Unknown pty: {id}"))?.writer)
+        };
+        let mut writer = writer.lock().unwrap();
+        writer.write_all(data.as_bytes()).map_err(|error| error.to_string())?;
+        writer.flush().map_err(|error| error.to_string())
     }
 
     pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
@@ -123,6 +142,10 @@ impl PtyManager {
             .master
             .resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
             .map_err(|error| error.to_string())
+    }
+
+    pub fn is_live(&self, id: &str) -> bool {
+        self.sessions.lock().unwrap().contains_key(id)
     }
 
     pub fn kill(&self, id: &str) -> Result<(), String> {

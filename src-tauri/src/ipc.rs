@@ -57,11 +57,17 @@ pub(crate) fn group_workspace_ids(store: &Store, group_id: &str) -> Vec<String> 
         .collect()
 }
 
+fn is_running(session: &Value) -> bool {
+    session.get("status").and_then(Value::as_str) == Some("running")
+}
+
 /// Stop a workspace's consoles and remember they were paused, not closed.
 pub(crate) fn pause_workspace(backend: &Backend, workspace_id: &str) -> Vec<Value> {
-    for session in workspace_sessions(&backend.store, workspace_id) {
+    for session in workspace_sessions(&backend.store, workspace_id).iter().filter(|session| is_running(session)) {
         let id = session.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-        let _ = backend.pty.kill(&id);
+        if backend.pty.is_live(&id) {
+            let _ = backend.pty.kill(&id);
+        }
         let _ = backend.store.update_entry("terminals", &id, |entry| {
             entry["workspacePaused"] = json!(true);
             entry["status"] = json!("stopped");
@@ -158,9 +164,11 @@ pub(crate) fn forget_removed_worktrees(store: &Store, backend: &Backend, keep_wo
 
 /// Stop a workspace's consoles without marking them paused (lease cleanup).
 pub(crate) fn stop_workspace(backend: &Backend, workspace_id: &str) -> Vec<Value> {
-    for session in workspace_sessions(&backend.store, workspace_id) {
+    for session in workspace_sessions(&backend.store, workspace_id).iter().filter(|session| is_running(session)) {
         let id = session.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-        let _ = backend.pty.kill(&id);
+        if backend.pty.is_live(&id) {
+            let _ = backend.pty.kill(&id);
+        }
         let _ = backend.store.update_entry("terminals", &id, |entry| {
             entry["status"] = json!("stopped");
         });
@@ -189,11 +197,13 @@ pub(crate) fn resume_group(app: &AppHandle, backend: &Backend, group_id: &str) -
 pub(crate) fn kill_group(backend: &Backend, group_id: &str) -> Vec<Value> {
     let mut killed = Vec::new();
     for workspace in group_workspace_ids(&backend.store, group_id) {
-        for session in workspace_sessions(&backend.store, &workspace) {
+        for session in workspace_sessions(&backend.store, &workspace).iter().filter(|session| is_running(session)) {
             let id = session.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-            let _ = backend.pty.kill(&id);
+            if backend.pty.is_live(&id) {
+                let _ = backend.pty.kill(&id);
+            }
             backend.store.remove_entry("terminals", &id);
-            killed.push(session);
+            killed.push(session.clone());
         }
     }
     killed
@@ -323,56 +333,116 @@ fn resolve_checkout(workspace: &Value, requested: &str) -> String {
         .unwrap_or_else(|| requested.to_string())
 }
 
+/// Open a path or URL with the system handler (ShellExecuteW on Windows,
+/// xdg-open on Linux, open on macOS).
 fn open_path(target: &str) -> Result<Value, String> {
-    let result = {
-        #[cfg(target_os = "windows")]
-        {
-            Command::new("cmd").args(["/C", "start", "", target]).spawn()
-        }
-        #[cfg(target_os = "macos")]
-        {
-            Command::new("open").arg(target).spawn()
-        }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            Command::new("xdg-open").arg(target).spawn()
-        }
-    };
-    result.map(|_| Value::Null).map_err(|error| format!("Could not open {target}: {error}"))
+    open::that_detached(target).map(|_| Value::Null).map_err(|error| format!("Could not open {target}: {error}"))
+}
+
+fn launch_detached(program: &str, args: &[&str], cwd: Option<&str>) -> bool {
+    let mut command = Command::new(program);
+    command.args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    command.spawn().is_ok()
+}
+
+/// Launch an editor CLI; on Windows `cursor`/`code` are .cmd shims, so go
+/// through cmd.exe like the Electron app did.
+fn launch_editor(command: &str, target: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        launch_detached("cmd.exe", &["/c", command, "-n", target], None)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        launch_detached(command, &["-n", target], None)
+    }
 }
 
 fn open_editor(target: &str, editor: Option<&str>) -> Result<Value, String> {
-    let programs: &[&str] = match editor {
-        Some("vscode") => &["code", "cursor"],
-        Some("cursor") => &["cursor", "code"],
-        _ => &["cursor", "code"],
-    };
-    for program in programs {
-        if Command::new(program).arg(target).spawn().is_ok() {
-            return Ok(Value::Null);
-        }
+    let command = if editor == Some("vscode") { "code" } else { "cursor" };
+    if launch_editor(command, target) {
+        return Ok(Value::Null);
+    }
+    let fallback = if command == "cursor" { "code" } else { "cursor" };
+    if launch_editor(fallback, target) {
+        return Ok(Value::Null);
     }
     open_path(target)
 }
 
+/// command + args for the preferred terminal, mirroring preferredTerminalInvocation.
+fn preferred_terminal(preference: &str, target: &str) -> Option<(String, Vec<String>)> {
+    let windows = |preference: &str| -> Option<(String, Vec<String>)> {
+        match preference {
+            "windows-terminal" => Some(("wt.exe".into(), vec!["-d".into(), target.into()])),
+            "powershell" => Some(("powershell.exe".into(), vec!["-NoExit".into(), "-Command".into(), format!("Set-Location -LiteralPath '{}'", target.replace('\'', "''"))])),
+            "cmd" => Some(("cmd.exe".into(), vec!["/k".into()])),
+            _ => None
+        }
+    };
+    let linux = |preference: &str| -> Option<(String, Vec<String>)> {
+        let args: Vec<String> = match preference {
+            "x-terminal-emulator" => vec!["--working-directory".into(), target.into()],
+            "gnome-terminal" => vec![format!("--working-directory={target}")],
+            "konsole" => vec!["--workdir".into(), target.into()],
+            "xfce4-terminal" => vec!["--working-directory".into(), target.into()],
+            "kitty" => vec!["--directory".into(), target.into()],
+            "alacritty" => vec!["--working-directory".into(), target.into()],
+            "wezterm" => vec!["start".into(), "--cwd".into(), target.into()],
+            _ => return None
+        };
+        Some((preference.to_string(), args))
+    };
+
+    if cfg!(target_os = "windows") {
+        return windows(preference);
+    }
+    if cfg!(target_os = "linux") {
+        return linux(preference);
+    }
+    if cfg!(target_os = "macos") && (preference == "terminal" || preference == "iterm") {
+        return Some(("open".into(), vec!["-a".into(), if preference == "terminal" { "Terminal" } else { "iTerm" }.into(), target.into()]));
+    }
+    None
+}
+
 fn open_terminal(target: &str, preference: &str) -> Result<Value, String> {
-    #[cfg(target_os = "windows")]
-    {
-        let program = if preference == "windows-terminal" || preference == "auto" { "wt" } else { "powershell" };
-        let mut command = Command::new(program);
-        if program == "wt" { command.arg("-d").arg(target); } else { command.current_dir(target); }
-        return command.spawn().map(|_| Value::Null).map_err(|error| error.to_string());
+    let launch = |program: &str, args: &[String]| launch_detached(program, &args.iter().map(String::as_str).collect::<Vec<_>>(), Some(target));
+    if let Some((program, args)) = preferred_terminal(preference, target) {
+        if launch(&program, &args) {
+            return Ok(Value::Null);
+        }
     }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = preference;
-        return Command::new("open").args(["-a", "Terminal", target]).spawn().map(|_| Value::Null).map_err(|error| error.to_string());
+    if cfg!(target_os = "windows") {
+        if launch("wt.exe", &["-d".to_string(), target.to_string()]) {
+            return Ok(Value::Null);
+        }
+        if launch("cmd.exe", &["/k".to_string()]) {
+            return Ok(Value::Null);
+        }
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let program = if preference == "auto" { "x-terminal-emulator" } else { preference };
-        Command::new(program).current_dir(target).spawn().map(|_| Value::Null).map_err(|error| error.to_string())
+    if cfg!(target_os = "linux") {
+        for (program, args) in [
+            ("x-terminal-emulator", vec!["--working-directory".to_string(), target.to_string()]),
+            ("gnome-terminal", vec![format!("--working-directory={target}")]),
+            ("konsole", vec!["--workdir".to_string(), target.to_string()]),
+            ("xfce4-terminal", vec!["--working-directory".to_string(), target.to_string()]),
+            ("kitty", vec!["--directory".to_string(), target.to_string()]),
+            ("alacritty", vec!["--working-directory".to_string(), target.to_string()]),
+            ("wezterm", vec!["start".to_string(), "--cwd".to_string(), target.to_string()]),
+        ] {
+            if launch(program, &args) {
+                return Ok(Value::Null);
+            }
+        }
     }
+    if cfg!(target_os = "macos") && launch_detached("open", &["-a", "Terminal", target], Some(target)) {
+        return Ok(Value::Null);
+    }
+    Err(format!("Unable to open a terminal for {target}."))
 }
 
 pub fn now_ms() -> u128 {
@@ -384,6 +454,22 @@ pub fn now_ms() -> u128 {
 
 /// Spawn one plan step in a session's pty. Output is appended to the stored
 /// session; the exit code is sent back so a chain runner can start the next step.
+/// Marks the session as running under a fresh token, so a restarted console's
+/// previous runner cannot overwrite the new run's status.
+pub(crate) fn begin_run(store: &Store, session_id: &str) -> String {
+    let token = new_id("run");
+    let _ = store.update_entry("terminals", session_id, |entry| {
+        entry["status"] = json!("running");
+        entry["exitCode"] = Value::Null;
+        entry["runToken"] = json!(token);
+    });
+    token
+}
+
+fn owns_run(entry: &Value, token: &str) -> bool {
+    entry.get("runToken").and_then(Value::as_str) == Some(token)
+}
+
 pub(crate) fn spawn_step(
     app: &AppHandle,
     pty: &PtyManager,
@@ -391,6 +477,7 @@ pub(crate) fn spawn_step(
     session_id: &str,
     step: &Value,
     exits: Option<std::sync::mpsc::Sender<i32>>,
+    run_token: &str,
 ) -> Result<(), String> {
     let shell_line = step.get("shellLine").and_then(Value::as_str).unwrap_or_default();
     let cwd = step.get("cwd").and_then(Value::as_str).filter(|value| !value.is_empty()).map(str::to_string)
@@ -408,11 +495,7 @@ pub(crate) fn spawn_step(
     let output_id = session_id.to_string();
     let exit_store = Arc::clone(store);
     let exit_id = session_id.to_string();
-
-    let _ = exit_store.update_entry("terminals", session_id, |entry| {
-        entry["status"] = json!("running");
-        entry["exitCode"] = Value::Null;
-    });
+    let exit_token = run_token.to_string();
 
     pty.spawn(
         crate::pty::SpawnOptions {
@@ -434,8 +517,18 @@ pub(crate) fn spawn_step(
         }),
         Arc::new(move |_id: &str, code: i32| {
             let _ = exit_store.update_entry("terminals", &exit_id, |entry| {
+                if !owns_run(entry, &exit_token) {
+                    return;
+                }
                 entry["exitCode"] = json!(code);
                 entry["updatedAt"] = json!(now_ms() as u64);
+                // A chain runner owns the status while it runs; a manual stop
+                // keeps "stopped". Everything else is finished now.
+                let status = entry.get("status").and_then(Value::as_str).unwrap_or_default();
+                let chained = exits.is_some() && status == "running";
+                if !chained && status != "stopped" {
+                    entry["status"] = json!(if code == 0 { "exited" } else { "failed" });
+                }
             });
             if let Some(exits) = &exits {
                 let _ = exits.send(code);
@@ -447,22 +540,35 @@ pub(crate) fn spawn_step(
 
 /// Run the steps of a plan in order, stopping at the first non-zero exit, and
 /// emit the session exit event when the run is over (like the Electron manager).
-pub(crate) fn run_steps(app: AppHandle, pty: PtyManager, store: Arc<Store>, session_id: String, steps: Vec<Value>) {
+pub(crate) fn run_steps(app: AppHandle, pty: PtyManager, store: Arc<Store>, session_id: String, steps: Vec<Value>, run_token: String) {
     let total = steps.len();
     for (index, step) in steps.into_iter().enumerate() {
         let (exit_tx, exit_rx) = std::sync::mpsc::channel();
-        if spawn_step(&app, &pty, &store, &session_id, &step, Some(exit_tx)).is_err() {
-            let _ = store.update_entry("terminals", &session_id, |entry| entry["status"] = json!("failed"));
-            let _ = app.emit("terminals:exit", TerminalExit { session_id: session_id.clone(), exit_code: -1 });
+        if spawn_step(&app, &pty, &store, &session_id, &step, Some(exit_tx), &run_token).is_err() {
+            let superseded = store.update_entry("terminals", &session_id, |entry| {
+                if owns_run(entry, &run_token) {
+                    entry["status"] = json!("failed");
+                }
+            }).is_none();
+            if !superseded {
+                let _ = app.emit("terminals:exit", TerminalExit { session_id: session_id.clone(), exit_code: -1 });
+            }
             return;
         }
         let code = exit_rx.recv().unwrap_or(-1);
+        // A newer run (restart) took over: this one must stay silent.
+        let owned = store.array("terminals").iter().any(|entry| entry.get("id").and_then(Value::as_str) == Some(session_id.as_str()) && owns_run(entry, &run_token));
+        if !owned {
+            return;
+        }
         let last = index + 1 == total;
         if code == 0 && !last {
             continue;
         }
         let _ = store.update_entry("terminals", &session_id, |entry| {
-            entry["status"] = json!(if code == 0 { "exited" } else { "failed" });
+            if owns_run(entry, &run_token) && entry.get("status").and_then(Value::as_str) != Some("stopped") {
+                entry["status"] = json!(if code == 0 { "exited" } else { "failed" });
+            }
         });
         let _ = app.emit("terminals:exit", TerminalExit { session_id: session_id.clone(), exit_code: code });
         return;
@@ -476,17 +582,36 @@ pub(crate) fn start_terminal(app: &AppHandle, backend: &Backend, session_id: &st
         .into_iter()
         .find(|entry| entry.get("id").and_then(Value::as_str) == Some(session_id))
         .ok_or_else(|| format!("Unknown terminal: {session_id}"))?;
-    let step = json!({
-        "shellLine": session.get("shellLine").cloned().unwrap_or(Value::Null),
-        "cwd": session.get("cwd").cloned().unwrap_or(Value::Null),
-        "pythonEnvironment": session.get("pythonEnvironment").cloned().unwrap_or(Value::Null)
-    });
+    // Restart the whole plan (chains included) when it can be resolved; a
+    // custom console only has its stored shell line.
+    let command_id = session.get("commandId").and_then(Value::as_str).unwrap_or_default();
+    let plan = if command_id.contains("::custom::") {
+        None
+    } else {
+        let workspace_id = session.get("workspaceId").and_then(Value::as_str).unwrap_or_default();
+        backend.store.array("workspaces").into_iter().find(|workspace| workspace.get("id").and_then(Value::as_str) == Some(workspace_id))
+            .and_then(|workspace| crate::commands::resolve_run_plan(&workspace, command_id, session.get("worktreePath").and_then(Value::as_str)).ok().flatten())
+    };
+    let steps = plan
+        .as_ref()
+        .and_then(|plan| plan.get("steps").and_then(Value::as_array).cloned())
+        .filter(|steps| !steps.is_empty())
+        .unwrap_or_else(|| vec![json!({
+            "shellLine": session.get("shellLine").cloned().unwrap_or(Value::Null),
+            "cwd": session.get("cwd").cloned().unwrap_or(Value::Null),
+            "pythonEnvironment": session.get("pythonEnvironment").cloned().unwrap_or(Value::Null)
+        })]);
+    let title = plan.as_ref().and_then(|plan| plan.get("title")).cloned();
+    if let Some(title) = title {
+        let _ = backend.store.update_entry("terminals", session_id, |entry| entry["title"] = title);
+    }
+    let run_token = begin_run(&backend.store, session_id);
     let pty = backend.pty.clone();
     let store = Arc::clone(&backend.store);
     let app = app.clone();
     let id = session_id.to_string();
     // A dev server runs until stopped: start it in the background and answer now.
-    std::thread::spawn(move || run_steps(app, pty, store, id, vec![step]));
+    std::thread::spawn(move || run_steps(app, pty, store, id, steps, run_token));
     Ok(session)
 }
 
@@ -536,12 +661,13 @@ pub(crate) fn run_command(app: &AppHandle, backend: &Backend, command_id: &str, 
         "restorable": true
     });
     backend.store.push_entry("terminals", session.clone());
+    let run_token = begin_run(&backend.store, &session_id);
     let app = app.clone();
     let pty = backend.pty.clone();
     let store = Arc::clone(&backend.store);
     let id = session_id.clone();
     // Long-running commands must not hold the IPC call open.
-    std::thread::spawn(move || run_steps(app, pty, store, id, steps));
+    std::thread::spawn(move || run_steps(app, pty, store, id, steps, run_token));
     Ok(session)
 }
 
@@ -920,7 +1046,9 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
         }
         "terminals.restart" => {
             let id = arg_str(0);
-            let _ = backend.pty.kill(&id);
+            if backend.pty.is_live(&id) {
+                let _ = backend.pty.kill(&id);
+            }
             start_terminal(app, backend, &id)
         }
         "terminals.pauseWorkspace" => Ok(json!(pause_workspace(backend, &arg_str(0)))),
@@ -941,15 +1069,19 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
         }
         "terminals.stop" => {
             let id = arg_str(0);
-            let _ = backend.pty.kill(&id);
+            if backend.pty.is_live(&id) {
+                let _ = backend.pty.kill(&id);
+            }
             Ok(store
                 .update_entry("terminals", &id, |entry| entry["status"] = json!("stopped"))
                 .unwrap_or(Value::Null))
         }
         "terminals.stopAll" => {
-            for session in store.array("terminals") {
+            for session in store.array("terminals").iter().filter(|session| is_running(session)) {
                 if let Some(id) = session.get("id").and_then(Value::as_str) {
-                    let _ = backend.pty.kill(id);
+                    if backend.pty.is_live(id) {
+                        let _ = backend.pty.kill(id);
+                    }
                     let _ = store.update_entry("terminals", id, |entry| entry["status"] = json!("stopped"));
                 }
             }
@@ -957,7 +1089,9 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
         }
         "terminals.remove" => {
             let id = arg_str(0);
-            let _ = backend.pty.kill(&id);
+            if backend.pty.is_live(&id) {
+                let _ = backend.pty.kill(&id);
+            }
             store.remove_entry("terminals", &id);
             Ok(Value::Null)
         }

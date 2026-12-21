@@ -187,6 +187,7 @@ fn main() {
         Store::empty()
     }));
     let backend = Backend { store: store.clone(), pty: PtyManager::default() };
+    let pty_state = backend.pty.clone();
     let shutdown_backend = backend.clone();
     let setup_backend = backend.clone();
     let window_store = store.clone();
@@ -200,6 +201,7 @@ fn main() {
                 let _ = window.set_focus();
             }
         }))
+        .manage(pty_state)
         .manage(backend)
         .invoke_handler(tauri::generate_handler![ipc, pty_spawn, pty_write, pty_resize, pty_kill])
         .setup(move |app| {

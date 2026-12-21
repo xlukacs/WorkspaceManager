@@ -243,6 +243,9 @@ fn rename_key(object: &mut Map<String, Value>, from: &str, to: &str) {
 /// dropped even though the migration is simpler than the TypeScript original.
 fn decode_state(raw: Value) -> Result<Value, String> {
     let mut state = raw;
+    if !state.is_object() {
+        return Err("the store is not a JSON object".to_string());
+    }
     let version = state.get("version").and_then(Value::as_u64).unwrap_or(0);
     if version > STORE_VERSION {
         return Err(format!("Unsupported workspace store version: {version}"));
@@ -289,9 +292,12 @@ fn decode_state(raw: Value) -> Result<Value, String> {
             terminal
         }).collect::<Vec<_>>());
     }
-    let groups = state.get("groups").and_then(Value::as_array).cloned().unwrap_or_default();
-    let workspaces = state.get("workspaces").and_then(Value::as_array).cloned().unwrap_or_default();
-    let mut terminals = state.get("terminals").and_then(Value::as_array).cloned().unwrap_or_default();
+    let objects = |key: &str| -> Vec<Value> {
+        state.get(key).and_then(Value::as_array).cloned().unwrap_or_default().into_iter().filter(Value::is_object).collect()
+    };
+    let groups = objects("groups");
+    let workspaces = objects("workspaces");
+    let mut terminals = objects("terminals");
     terminals.truncate(MAX_TERMINALS);
     // The Electron store always handed out workspaces sorted by order/name.
     let mut workspaces: Vec<Value> = workspaces.into_iter().map(normalize_workspace).collect();
@@ -313,10 +319,26 @@ fn decode_state(raw: Value) -> Result<Value, String> {
 
 fn relative_environment_path(root_path: &str, target_path: &str) -> Value {
     let root = root_path.replace('\\', "/");
-    let root = root.trim_end_matches('/').to_lowercase();
+    let root = root.trim_end_matches('/');
     let target = target_path.replace('\\', "/");
-    if target.to_lowercase().starts_with(&format!("{root}/")) {
-        return json!(target[root.len() + 1..]);
+    // Compare char by char, tracking the target's own byte offsets: lowering a
+    // character can change its byte length (ẞ -> ß).
+    let prefix = format!("{root}/");
+    let mut offset = 0;
+    let mut matched = true;
+    for prefix_char in prefix.chars() {
+        let Some(target_char) = target.get(offset..).and_then(|rest| rest.chars().next()) else {
+            matched = false;
+            break;
+        };
+        if !target_char.to_lowercase().eq(prefix_char.to_lowercase()) {
+            matched = false;
+            break;
+        }
+        offset += target_char.len_utf8();
+    }
+    if matched {
+        return json!(&target[offset..]);
     }
     // An environment outside the workspace cannot be reused in other checkouts.
     Value::Null
@@ -408,7 +430,7 @@ fn workspace_from_legacy(mut workspace: Value, group_id: Option<Value>) -> Value
 
 fn normalize_state(raw: Value) -> Value {
     decode_state(raw).unwrap_or_else(|error| {
-        eprintln!("[store] {error}; keeping the file unchanged and starting empty");
+        eprintln!("[store] {error}; starting empty");
         default_state()
     })
 }
@@ -444,6 +466,17 @@ impl Store {
             Some(raw) => {
                 match serde_json::from_str::<Value>(&raw) {
                     Ok(parsed) => {
+                        if !parsed.is_object() {
+                            eprintln!("[store] Invalid store {}: not a JSON object; starting empty", path.display());
+                            backup_corrupt(&path);
+                            return Ok(Store {
+                                path: Arc::new(path),
+                                state: Arc::new(Mutex::new(default_state())),
+                                generation: Arc::new(AtomicU64::new(0)),
+                                timer_running: Arc::new(AtomicBool::new(false)),
+                                save_lock: Arc::new(Mutex::new(())),
+                            });
+                        }
                         let version = parsed.get("version").and_then(Value::as_u64).unwrap_or(0);
                         if version < 12 && version > 0 {
                             backup_before_migration(&path);
@@ -794,6 +827,24 @@ mod tests {
             assert!(workspace.get("quickLinks").map(Value::is_array).unwrap_or(false));
         }
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_non_object_store_starts_empty_with_a_backup() {
+        let (store, path) = temp_store(Some("[]"));
+        assert!(path.with_file_name("workspace-manager.corrupt.json").exists());
+        assert_eq!(store.get("version"), json!(STORE_VERSION));
+        assert_eq!(store.array("workspaces"), Vec::<Value>::new());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn environment_paths_handle_unicode_case_folding() {
+        // Lowercasing ẞ -> ß changes the byte length; slicing must stay safe.
+        assert_eq!(relative_environment_path("/tmp/ẞ", "/tmp/ß/.venv"), json!(".venv"));
+        assert_eq!(relative_environment_path("/repo", "/repo/.venv"), json!(".venv"));
+        assert_eq!(relative_environment_path("/repo", "/elsewhere/.venv"), Value::Null);
+        assert_eq!(relative_environment_path("/repo", "/repo"), Value::Null);
     }
 
     #[test]
