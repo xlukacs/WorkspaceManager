@@ -13,6 +13,9 @@ full app still lives in `src/`.
 - `src-tauri/src/store.rs`: reads the same `workspace-manager.json` the
   Electron app uses. It never writes to disk; edits live in memory, so the
   spike cannot corrupt real app data.
+- `src-tauri/src/commands.ts`: Rust port of `commandIndex` and
+  `listWorkspaceCommands` (`workspaceCommands.ts`), powering the Scripts and
+  Docker panels.
 - `src-tauri/src/ipc.rs`: one `ipc` command that mirrors Electron's
   `ipcMain.handle` channel names 1:1 (`settings.get`, `workspaces.list`,
   `terminals.restore`, ...). Channels are ported one at a time; unported ones
@@ -69,7 +72,10 @@ Windows uses WebView2 (preinstalled on Windows 11) and the MSVC toolchain.
   resize, write, kill, exit codes (3 passing tests).
 - Tauri 2 builds on this machine and runs.
 - The existing React renderer boots in the Tauri webview against a Tauri-backed
-  `workspaceApi` adapter, showing real data from the store.
+  `workspaceApi` adapter, showing real data from the store, with the Scripts
+  and Docker panels populated by the Rust command index.
+- The Rust command index matches the TypeScript original on a shared fixture:
+  same favorites, group order, command ids, and deep-equal command objects.
 - The binary is ~8 MB stripped vs 241 MB for Electron.
 
 ## What is not proven
@@ -82,8 +88,8 @@ Windows uses WebView2 (preinstalled on Windows 11) and the MSVC toolchain.
   nothing ran on WKWebView.
 - **Cold start**: no numbers yet.
 - **Ported surface**: reads work (settings, ui, groups, workspaces, terminals,
-  links, migration notes); command and docker discovery return empty lists;
-  git, import and most writes are not ported and return an error.
+  links, migration notes) and command/docker discovery is ported; git, import
+  and most writes are not ported and return an error.
 - Packaged installers, signing, updater, macOS polish.
 
 ## Next steps if this is pursued

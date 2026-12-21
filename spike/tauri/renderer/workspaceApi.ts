@@ -142,7 +142,7 @@ export function installTauriWorkspaceApi() {
   // Headless verification: report what actually rendered. Rust prints it
   // only when WSM_SPIKE_REPORT=1.
   setTimeout(() => {
-    const text = document.body.innerText.replace(/\s+/g, ' ').trim().slice(0, 400)
+    const text = document.body.innerText.replace(/\s+/g, ' ').trim().slice(0, 2000)
     void call('debug.log', `mounted: ${text}`)
   }, 3000)
 }

@@ -157,8 +157,22 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
             store.set("migrationNotes", json!([]));
             Ok(Value::Null)
         }
-        "commands.list" => Ok(json!({ "favorites": [], "groups": [] })),
-        "docker.list" => Ok(json!({ "groups": [] })),
+        "commands.list" => {
+            let workspace = store
+                .array("workspaces")
+                .into_iter()
+                .find(|entry| entry.get("id").and_then(Value::as_str) == Some(arg_str(0).as_str()))
+                .unwrap_or(Value::Null);
+            Ok(crate::commands::list_commands(&workspace))
+        }
+        "docker.list" => {
+            let workspace = store
+                .array("workspaces")
+                .into_iter()
+                .find(|entry| entry.get("id").and_then(Value::as_str) == Some(arg_str(0).as_str()))
+                .unwrap_or(Value::Null);
+            Ok(crate::commands::list_docker(&workspace))
+        }
         "git.getSummary" => Ok(Value::Null),
         "links.list" => Ok(store
             .array("workspaces")
