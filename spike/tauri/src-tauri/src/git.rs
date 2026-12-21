@@ -89,6 +89,25 @@ pub fn summary(root_path: &str) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parses_worktree_list_and_marks_the_main_checkout() {
+        let output = "worktree /repo\nHEAD abc\nbranch refs/heads/main\n\nworktree /repo/.worktrees/feature\nHEAD def\nbranch refs/heads/feature\nlocked\n\nworktree /repo/bare\nbare\n";
+        let list = parse_worktree_list(output, "/repo");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["path"], json!("/repo"));
+        assert_eq!(list[0]["isMain"], json!(true));
+        assert_eq!(list[0]["branch"], json!("main"));
+        assert_eq!(list[1]["isLocked"], json!(true));
+        assert_eq!(list[1]["isMain"], json!(false));
+    }
+
+    #[test]
+    fn sanitizes_branch_names_for_directories() {
+        assert_eq!(sanitize_branch_directory_name("refs/heads/feature/login flow"), "feature-login-flow");
+        assert_eq!(sanitize_branch_directory_name("///"), "worktree");
+    }
+
+
     use super::*;
 
     #[test]
@@ -103,4 +122,151 @@ mod tests {
         assert_eq!(summary["lastCommitTimestamp"], json!(1700000000));
         assert!(summary["lastCommitRelative"].as_str().unwrap().ends_with("ago"));
     }
+}
+
+// ---- worktrees ----
+
+fn sanitize_branch_directory_name(branch: &str) -> String {
+    let trimmed = branch.trim().trim_start_matches("refs/heads/");
+    let sanitized: String = trimmed
+        .chars()
+        .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || c == '/' || c == '\\' || c.is_whitespace() { '-' } else { c })
+        .collect();
+    let collapsed = sanitized.split('-').filter(|part| !part.is_empty()).collect::<Vec<_>>().join("-");
+    if collapsed.is_empty() { "worktree".to_string() } else { collapsed }
+}
+
+pub fn default_worktrees_root(root: &str) -> String {
+    format!("{}/.worktrees", root.trim_end_matches(['/', '\\']))
+}
+
+/// parseGitWorktreeList from git.ts.
+pub fn parse_worktree_list(output: &str, workspace_root: &str) -> Vec<Value> {
+    let normalized_root = workspace_root.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    let mut worktrees: Vec<Value> = Vec::new();
+    let mut current: Option<Value> = None;
+
+    for line in output.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("worktree ") {
+            if let Some(previous) = current.take() {
+                if !previous.get("isBare").and_then(Value::as_bool).unwrap_or(false) {
+                    worktrees.push(previous);
+                }
+            }
+            let path = path.replace('\\', "/");
+            current = Some(json!({
+                "path": path.clone(),
+                "branch": null,
+                "head": null,
+                "isMain": path.trim_end_matches('/').to_lowercase() == normalized_root,
+                "isBare": false,
+                "isLocked": false,
+                "isDirty": false,
+                "isMissing": false,
+                "lastActivityAt": null,
+                "lastActivityRelative": null
+            }));
+            continue;
+        }
+        let Some(entry) = current.as_mut() else { continue };
+        if let Some(head) = line.strip_prefix("HEAD ") {
+            entry["head"] = json!(head);
+        } else if let Some(branch) = line.strip_prefix("branch ") {
+            entry["branch"] = json!(branch.strip_prefix("refs/heads/").unwrap_or(branch));
+        } else if line == "bare" {
+            entry["isBare"] = json!(true);
+        } else if line.starts_with("locked") {
+            entry["isLocked"] = json!(true);
+        }
+    }
+    if let Some(last) = current {
+        if !last.get("isBare").and_then(Value::as_bool).unwrap_or(false) {
+            worktrees.push(last);
+        }
+    }
+    if !worktrees.is_empty() && !worktrees.iter().any(|entry| entry.get("isMain").and_then(Value::as_bool).unwrap_or(false)) {
+        worktrees[0]["isMain"] = json!(true);
+    }
+    worktrees.sort_by(|left, right| {
+        let main = right.get("isMain").and_then(Value::as_bool).unwrap_or(false)
+            .cmp(&left.get("isMain").and_then(Value::as_bool).unwrap_or(false));
+        main.then_with(|| {
+            let label = |entry: &Value| entry.get("branch").and_then(Value::as_str).map(str::to_string)
+                .unwrap_or_else(|| entry.get("path").and_then(Value::as_str).unwrap_or_default().to_string());
+            label(left).cmp(&label(right))
+        })
+    });
+    worktrees
+}
+
+/// Enrich with the cheap facts the UI shows: is it still on disk, is it dirty.
+fn enrich(mut worktree: Value) -> Value {
+    let path = worktree.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
+    if !std::path::Path::new(&path).exists() {
+        worktree["isMissing"] = json!(true);
+        return worktree;
+    }
+    worktree["isDirty"] = json!(run_git(&path, &["status", "--porcelain"]).map(|out| !out.trim().is_empty()).unwrap_or(false));
+    worktree
+}
+
+pub fn list_worktrees(root: &str) -> Vec<Value> {
+    run_git(root, &["worktree", "list", "--porcelain"])
+        .map(|output| parse_worktree_list(&output, root).into_iter().map(enrich).collect())
+        .unwrap_or_default()
+}
+
+fn ensure_worktrees_gitignore(root: &str) -> Result<(), String> {
+    use std::io::Write;
+    let path = format!("{}/.gitignore", root.trim_end_matches(['/', '\\']));
+    let content = std::fs::read_to_string(&path).unwrap_or_default();
+    let listed = content.lines().any(|line| matches!(line.trim(), ".worktrees" | ".worktrees/" | "/.worktrees" | "/.worktrees/"));
+    if listed {
+        return Ok(());
+    }
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|error| error.to_string())?;
+    let leading = if content.is_empty() || content.ends_with('\n') { "" } else { "\n" };
+    write!(file, "{leading}# Local git worktrees managed by Workspace Manager\n.worktrees/\n").map_err(|error| error.to_string())
+}
+
+pub fn convert_repo_to_worktrees(root: &str, worktrees_root: Option<&str>) -> Result<String, String> {
+    let target = worktrees_root.map(str::to_string).unwrap_or_else(|| default_worktrees_root(root));
+    std::fs::create_dir_all(&target).map_err(|error| error.to_string())?;
+    ensure_worktrees_gitignore(root)?;
+    Ok(target)
+}
+
+pub fn create_worktree(root: &str, worktrees_root: &str, branch: &str, create_branch: bool) -> Result<String, String> {
+    let branch = branch.trim().trim_start_matches("refs/heads/");
+    if branch.is_empty() {
+        return Err("Branch name is required.".to_string());
+    }
+    std::fs::create_dir_all(worktrees_root).map_err(|error| error.to_string())?;
+    ensure_worktrees_gitignore(root)?;
+    let target = format!("{}/{}", worktrees_root.trim_end_matches(['/', '\\']), sanitize_branch_directory_name(branch));
+    if std::path::Path::new(&target).exists() {
+        return Err(format!("A worktree already exists at {target}"));
+    }
+    let args = if create_branch {
+        vec!["worktree", "add", "-b", branch, &target]
+    } else {
+        vec!["worktree", "add", &target, branch]
+    };
+    run_git(root, &args)?;
+    Ok(target)
+}
+
+pub fn remove_worktree(root: &str, worktree: &str, force: bool) -> Result<(), String> {
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(worktree);
+    run_git(root, &args)?;
+    let _ = run_git(root, &["worktree", "prune", "--expire", "now"]);
+    Ok(())
 }

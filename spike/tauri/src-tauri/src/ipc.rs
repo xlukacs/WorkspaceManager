@@ -65,6 +65,14 @@ fn terminal_sessions(store: &Store) -> Vec<Value> {
         .collect()
 }
 
+fn find_workspace(store: &Store, id: &str) -> Result<Value, String> {
+    store
+        .array("workspaces")
+        .into_iter()
+        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(id))
+        .ok_or_else(|| format!("Workspace not found: {id}"))
+}
+
 fn now_ms() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -72,16 +80,20 @@ fn now_ms() -> u128 {
         .unwrap_or_default()
 }
 
-/// Spawn a command line in a session's pty and keep the stored session in sync:
-/// output is appended to its buffer, and the exit code and status are recorded.
-fn spawn_session(
+/// Spawn one plan step in a session's pty. Output is appended to the stored
+/// session; the exit code is sent back so a chain runner can start the next step.
+fn spawn_step(
     app: &AppHandle,
-    backend: &Backend,
+    pty: &PtyManager,
+    store: &Arc<Store>,
     session_id: &str,
-    shell_line: &str,
-    cwd: &str,
-    python: Option<&Value>,
+    step: &Value,
+    exits: Option<std::sync::mpsc::Sender<i32>>,
 ) -> Result<(), String> {
+    let shell_line = step.get("shellLine").and_then(Value::as_str).unwrap_or_default();
+    let cwd = step.get("cwd").and_then(Value::as_str).unwrap_or("/");
+    let python = step.get("pythonEnvironment").filter(|value| !value.is_null());
+
     let mut env: Vec<(String, String)> = vec![("TERM".into(), "xterm-256color".into())];
     if let Some(python) = python {
         let scripts = python.get("scriptsPath").and_then(Value::as_str).unwrap_or_default();
@@ -93,13 +105,17 @@ fn spawn_session(
     }
 
     let output_app = app.clone();
-    let output_store = Arc::clone(&backend.store);
+    let output_store = Arc::clone(store);
     let output_id = session_id.to_string();
-    let exit_app = app.clone();
-    let exit_store = Arc::clone(&backend.store);
+    let exit_store = Arc::clone(store);
     let exit_id = session_id.to_string();
 
-    backend.pty.spawn(
+    let _ = exit_store.update_entry("terminals", session_id, |entry| {
+        entry["status"] = json!("running");
+        entry["exitCode"] = Value::Null;
+    });
+
+    pty.spawn(
         crate::pty::SpawnOptions {
             id: session_id,
             shell: "bash",
@@ -125,19 +141,38 @@ fn spawn_session(
         }),
         Arc::new(move |_id: &str, code: i32| {
             let _ = exit_store.update_entry("terminals", &exit_id, |entry| {
-                entry["status"] = json!(if code == 0 { "exited" } else { "failed" });
                 entry["exitCode"] = json!(code);
                 entry["updatedAt"] = json!(now_ms() as u64);
             });
-            let _ = exit_app.emit("terminals:exit", TerminalExit { session_id: exit_id.clone(), exit_code: code });
+            if let Some(exits) = &exits {
+                let _ = exits.send(code);
+            }
         }),
     )?;
-
-    let _ = backend.store.update_entry("terminals", session_id, |entry| {
-        entry["status"] = json!("running");
-        entry["exitCode"] = Value::Null;
-    });
     Ok(())
+}
+
+/// Run the steps of a plan in order, stopping at the first non-zero exit, and
+/// emit the session exit event when the run is over (like the Electron manager).
+fn run_steps(app: AppHandle, pty: PtyManager, store: Arc<Store>, session_id: String, steps: Vec<Value>) {
+    let total = steps.len();
+    for (index, step) in steps.into_iter().enumerate() {
+        let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+        if spawn_step(&app, &pty, &store, &session_id, &step, Some(exit_tx)).is_err() {
+            let _ = store.update_entry("terminals", &session_id, |entry| entry["status"] = json!("failed"));
+            return;
+        }
+        let code = exit_rx.recv().unwrap_or(-1);
+        let last = index + 1 == total;
+        if code == 0 && !last {
+            continue;
+        }
+        let _ = store.update_entry("terminals", &session_id, |entry| {
+            entry["status"] = json!(if code == 0 { "exited" } else { "failed" });
+        });
+        let _ = app.emit("terminals:exit", TerminalExit { session_id: session_id.clone(), exit_code: code });
+        return;
+    }
 }
 
 fn start_terminal(app: &AppHandle, backend: &Backend, session_id: &str) -> Result<Value, String> {
@@ -147,10 +182,14 @@ fn start_terminal(app: &AppHandle, backend: &Backend, session_id: &str) -> Resul
         .into_iter()
         .find(|entry| entry.get("id").and_then(Value::as_str) == Some(session_id))
         .ok_or_else(|| format!("Unknown terminal: {session_id}"))?;
-    let shell_line = session.get("shellLine").and_then(Value::as_str).unwrap_or_default().to_string();
-    let cwd = session.get("cwd").and_then(Value::as_str).unwrap_or("/").to_string();
-    let python = session.get("pythonEnvironment").filter(|value| !value.is_null()).cloned();
-    spawn_session(app, backend, session_id, &shell_line, &cwd, python.as_ref())?;
+    let step = json!({
+        "shellLine": session.get("shellLine").cloned().unwrap_or(Value::Null),
+        "cwd": session.get("cwd").cloned().unwrap_or(Value::Null),
+        "pythonEnvironment": session.get("pythonEnvironment").cloned().unwrap_or(Value::Null)
+    });
+    let pty = backend.pty.clone();
+    let store = Arc::clone(&backend.store);
+    run_steps(app.clone(), pty, store, session_id.to_string(), vec![step]);
     Ok(backend
         .store
         .array("terminals")
@@ -171,10 +210,8 @@ fn run_command(app: &AppHandle, backend: &Backend, command_id: &str, worktree: O
         .ok_or_else(|| format!("Unknown command: {command_id}"))?;
     let plan = crate::commands::resolve_run_plan(&workspace, command_id, worktree)?
         .ok_or_else(|| format!("Unable to resolve command: {command_id}"))?;
-    if plan.get("kind").and_then(Value::as_str) == Some("chain") {
-        return Err("Command chains are not ported to the Tauri spike yet.".to_string());
-    }
-    let step = plan.get("steps").and_then(Value::as_array).and_then(|steps| steps.first()).cloned().unwrap_or(Value::Null);
+    let steps = plan.get("steps").and_then(Value::as_array).cloned().unwrap_or_default();
+    let step = steps.first().cloned().unwrap_or(Value::Null);
     let created = now_ms() as u64;
     let session_id = format!("tauri-session-{created}-{}", created % 10_000);
     let session = json!({
@@ -197,15 +234,7 @@ fn run_command(app: &AppHandle, backend: &Backend, command_id: &str, worktree: O
         "restorable": true
     });
     backend.store.push_entry("terminals", session.clone());
-    let python = session.get("pythonEnvironment").filter(|value| !value.is_null()).cloned();
-    spawn_session(
-        app,
-        backend,
-        &session_id,
-        session.get("shellLine").and_then(Value::as_str).unwrap_or_default(),
-        session.get("cwd").and_then(Value::as_str).unwrap_or("/"),
-        python.as_ref(),
-    )?;
+    run_steps(app.clone(), backend.pty.clone(), Arc::clone(&backend.store), session_id, steps);
     Ok(session)
 }
 
@@ -364,6 +393,53 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
         "system.openInEditor" => open_with("code", &arg_str(0)),
         "system.openInTerminal" => open_with("x-terminal-emulator", &arg_str(0)),
         "system.openWorkspace" => open_with("xdg-open", &arg_str(1)),
+
+        "git.convertRepoToWorktrees" => {
+            let id = arg_str(0);
+            let workspace = find_workspace(store, &id)?;
+            let root = workspace.get("rootPath").and_then(Value::as_str).unwrap_or_default();
+            let worktrees_root = crate::git::convert_repo_to_worktrees(root, None)?;
+            let worktrees = crate::git::list_worktrees(root);
+            let updated = store
+                .update_entry("workspaces", &id, |entry| {
+                    entry["gitWorktreesRoot"] = json!(worktrees_root);
+                    entry["gitWorktrees"] = json!(worktrees);
+                })
+                .unwrap_or(workspace);
+            Ok(json!({ "workspace": updated, "worktreesRoot": worktrees_root }))
+        }
+        "git.createWorktree" => {
+            let input = arg(0);
+            let id = input.get("workspaceId").and_then(Value::as_str).unwrap_or_default().to_string();
+            let workspace = find_workspace(store, &id)?;
+            let root = workspace.get("rootPath").and_then(Value::as_str).unwrap_or_default();
+            let worktrees_root = workspace
+                .get("gitWorktreesRoot")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| crate::git::default_worktrees_root(root));
+            let branch = input.get("branch").and_then(Value::as_str).unwrap_or_default();
+            let create_branch = input.get("createBranch").and_then(Value::as_bool).unwrap_or(false);
+            let worktree_path = crate::git::create_worktree(root, &worktrees_root, branch, create_branch)?;
+            let worktrees = crate::git::list_worktrees(root);
+            let updated = store
+                .update_entry("workspaces", &id, |entry| entry["gitWorktrees"] = json!(worktrees))
+                .unwrap_or(workspace);
+            Ok(json!({ "workspace": updated, "worktreePath": worktree_path }))
+        }
+        "git.removeWorktree" => {
+            let input = arg(0);
+            let id = input.get("workspaceId").and_then(Value::as_str).unwrap_or_default().to_string();
+            let worktree = input.get("worktreePath").and_then(Value::as_str).unwrap_or_default().to_string();
+            let workspace = find_workspace(store, &id)?;
+            let root = workspace.get("rootPath").and_then(Value::as_str).unwrap_or_default();
+            crate::git::remove_worktree(root, &worktree, false)?;
+            let worktrees = crate::git::list_worktrees(root);
+            let updated = store
+                .update_entry("workspaces", &id, |entry| entry["gitWorktrees"] = json!(worktrees))
+                .unwrap_or(workspace);
+            Ok(json!({ "workspace": updated, "worktreePath": worktree }))
+        }
 
         // Headless check: the UI reports what it rendered. Off unless asked.
         "debug.log" => {

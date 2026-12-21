@@ -16,8 +16,9 @@ full app still lives in `src/`.
 - `src-tauri/src/commands.rs`: Rust port of `commandIndex`,
   `listWorkspaceCommands` and `resolveRunPlan` (`workspaceCommands.ts`),
   powering the Scripts and Docker panels and running their commands.
-- `src-tauri/src/git.rs`: Rust port of the read-only git summary
-  (`git.ts`).
+- `src-tauri/src/git.rs`: Rust port of the git summary and the worktree
+  operations (list, create, remove, convert to a `.worktrees` layout) from
+  `git.ts`.
 - `src-tauri/src/ipc.rs`: one `ipc` command that mirrors Electron's
   `ipcMain.handle` channel names 1:1 (`settings.get`, `workspaces.list`,
   `terminals.restore`, ...). Channels are ported one at a time; unported ones
@@ -86,6 +87,11 @@ Windows uses WebView2 (preinstalled on Windows 11) and the MSVC toolchain.
   pty, streams output into the session buffer, and records the exit code
   (checked with the `WSM_SPIKE_EVAL` automation hook: `pnpm install` ran,
   status exited, exit 0, 782 chars captured).
+- Command chains run every step in order and stop on the first failure
+  (fixture: `two` depends on `one` -> both echoed, exit 0; a failing first
+  step ended the run with its exit code).
+- Worktree create/remove round-trips against a real repository: a linked
+  checkout appeared in `git worktree list` and was removed again.
 - The binary is ~8 MB stripped vs 241 MB for Electron.
 
 ## What is not proven
@@ -98,9 +104,9 @@ Windows uses WebView2 (preinstalled on Windows 11) and the MSVC toolchain.
   nothing ran on WKWebView.
 - **Cold start**: no numbers yet.
 - **Ported surface**: reads work (settings, ui, groups, workspaces, terminals,
-  links, migration notes), command/docker discovery and single-step runs are
-  ported, and the git summary is ported. Command chains, git worktree
-  mutations, import and most writes are not ported and return an error.
+  links, migration notes), command/docker discovery and runs (including
+  chains) are ported, as are the git summary and worktree create/remove/convert.
+  Worktree cleanup, import and most writes are not ported and return an error.
 - Packaged installers, signing, updater, macOS polish.
 
 ## Next steps if this is pursued

@@ -25,9 +25,11 @@ pub struct SpawnOptions<'a> {
     pub env: &'a [(String, String)],
 }
 
-#[derive(Default)]
+/// Cloneable handle: sessions live behind an Arc so chain runners and the
+/// Tauri state can share one manager.
+#[derive(Clone, Default)]
 pub struct PtyManager {
-    sessions: Mutex<HashMap<String, PtySession>>,
+    sessions: Arc<Mutex<HashMap<String, PtySession>>>,
 }
 
 impl PtyManager {
