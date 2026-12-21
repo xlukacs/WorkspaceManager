@@ -20,6 +20,25 @@ struct PtySession {
     generation: u64,
 }
 
+/// The process group a pid belongs to (Linux reads /proc, others ask ps).
+#[cfg(not(target_os = "windows"))]
+fn process_group_of(pid: u32) -> Option<i32> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // The command name in parentheses may contain spaces and parentheses.
+        let rest = stat.rsplit_once(')')?.1;
+        let mut fields = rest.split_whitespace();
+        fields.next()?; // state
+        fields.next()?.parse().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let output = std::process::Command::new("ps").args(["-o", "pgid=", "-p", &pid.to_string()]).output().ok()?;
+        String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+    }
+}
+
 /// Stop the whole process tree, not just the shell. A dev server's children
 /// outlive the shell otherwise, exactly like the Electron app's processTree.ts.
 fn kill_process_tree(pid: u32) {
@@ -36,9 +55,15 @@ fn kill_process_tree(pid: u32) {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let group = format!("-{pid}");
-        let _ = std::process::Command::new("kill").args(["-TERM", &group]).status();
-        let _ = std::process::Command::new("kill").args(["-KILL", &group]).status();
+        // Only signal the process group when it is really our child's own
+        // session: never a group that belongs to someone else.
+        let group_leader = process_group_of(pid) == Some(pid as i32);
+        if group_leader {
+            let group = format!("-{pid}");
+            let _ = std::process::Command::new("kill").args(["-TERM", &group]).status();
+            let _ = std::process::Command::new("kill").args(["-KILL", &group]).status();
+        }
+        let _ = std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).status();
         let _ = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
     }
 }
