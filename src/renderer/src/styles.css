@@ -2115,12 +2115,19 @@ input[type='radio'] {
 }
 
 .terminal-surface {
+  position: relative;
   flex: 1 1 auto;
   height: 100%;
   min-width: 0;
   min-height: 0;
   padding: 0;
   contain: content;
+}
+
+/* One mounted xterm per console; only the active console is displayed. */
+.terminal-instance {
+  position: absolute;
+  inset: 0;
 }
 
 .terminal-surface .xterm {

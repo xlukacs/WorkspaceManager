@@ -189,8 +189,9 @@ async function buildConsole(
 
   const element = document.createElement('div')
   element.className = 'terminal-instance'
-  element.style.width = '100%'
-  element.style.height = '100%'
+  // Cached consoles stay mounted and stack in the same box; the active one
+  // is shown by toggling display (see .terminal-instance in styles.css).
+  element.style.display = 'none'
   terminal.open(element)
 
   const disposables: CachedConsole['disposables'] = []
@@ -411,7 +412,8 @@ export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; s
       entry = created
       entry.lastUsed = Date.now()
       activeEntryRef.current = entry
-      container.append(entry.element)
+      if (entry.element.parentElement !== container) container.append(entry.element)
+      entry.element.style.display = ''
       terminalRef.current = entry.terminal
       fitRef.current = entry.fit
       searchRef.current = entry.search
@@ -462,7 +464,7 @@ export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; s
       cleanupContainer?.()
       if (entry) {
         entry.lastUsed = Date.now()
-        entry.element.remove()
+        entry.element.style.display = 'none'
         if (activeEntryRef.current === entry) activeEntryRef.current = null
         if (terminalRef.current === entry.terminal) {
           terminalRef.current = null
