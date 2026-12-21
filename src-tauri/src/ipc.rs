@@ -37,17 +37,7 @@ fn platform() -> &'static str {
 }
 
 pub(crate) fn terminal_sessions(store: &Store) -> Vec<Value> {
-    store
-        .array("terminals")
-        .into_iter()
-        .map(|mut session| {
-            // A pty does not survive a restart; the Electron app restores them stopped too.
-            if session.get("status").and_then(Value::as_str) == Some("running") {
-                session["status"] = json!("stopped");
-            }
-            session
-        })
-        .collect()
+    store.array("terminals")
 }
 
 fn workspace_sessions(store: &Store, workspace_id: &str) -> Vec<Value> {
@@ -97,6 +87,30 @@ pub(crate) fn resume_workspace(app: &AppHandle, backend: &Backend, workspace_id:
         }
     }
     Ok(json!({ "sessions": sessions, "warnings": warnings }))
+}
+
+/// One cleanup at a time per workspace, like runningCleanups in ipc.ts.
+fn running_cleanups() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static RUNNING: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    RUNNING.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+struct CleanupGuard(String);
+
+impl CleanupGuard {
+    fn acquire(workspace_id: &str) -> Result<Self, String> {
+        let mut running = running_cleanups().lock().unwrap();
+        if !running.insert(workspace_id.to_string()) {
+            return Err("A cleanup is already running for this workspace.".to_string());
+        }
+        Ok(CleanupGuard(workspace_id.to_string()))
+    }
+}
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        running_cleanups().lock().unwrap().remove(&self.0);
+    }
 }
 
 fn comparable_path(value: &str) -> String {
@@ -225,7 +239,9 @@ pub(crate) fn merge_scanned(existing: Value, scanned: Value) -> Value {
 pub(crate) fn upsert_workspace(store: &Store, workspace: Value) -> Value {
     let id = workspace.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
     if store.update_entry("workspaces", &id, |entry| *entry = workspace.clone()).is_none() {
-        store.push_entry("workspaces", workspace.clone());
+        let mut workspaces = store.array("workspaces");
+        workspaces.push(workspace.clone());
+        store.set("workspaces", json!(workspaces));
     }
     workspace
 }
@@ -236,7 +252,11 @@ pub(crate) fn rescan_workspace(store: &Store, id: &str) -> Result<Value, String>
     let root = existing.get("rootPath").and_then(Value::as_str).ok_or("Workspace has no root path.")?;
     let group = existing.get("groupId").and_then(Value::as_str);
     let scanned = crate::scan::scan_workspace(root, group);
-    Ok(upsert_workspace(store, merge_scanned(existing, scanned)))
+    let mut merged = merge_scanned(existing.clone(), scanned);
+    if let Some(name) = existing.get("nameOverride").and_then(Value::as_str) {
+        merged["name"] = json!(name);
+    }
+    Ok(upsert_workspace(store, merged))
 }
 
 /// findCandidatesFromPaths: detect each path (or its children when the path
@@ -333,7 +353,7 @@ fn open_terminal(target: &str, preference: &str) -> Result<Value, String> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let program = if preference == "auto" { "x-terminal-emulator" } else { preference };
-        return Command::new(program).current_dir(target).spawn().map(|_| Value::Null).map_err(|error| error.to_string());
+        Command::new(program).current_dir(target).spawn().map(|_| Value::Null).map_err(|error| error.to_string())
     }
 }
 
@@ -355,13 +375,15 @@ pub(crate) fn spawn_step(
     exits: Option<std::sync::mpsc::Sender<i32>>,
 ) -> Result<(), String> {
     let shell_line = step.get("shellLine").and_then(Value::as_str).unwrap_or_default();
-    let cwd = step.get("cwd").and_then(Value::as_str).unwrap_or("/");
+    let cwd = step.get("cwd").and_then(Value::as_str).filter(|value| !value.is_empty()).map(str::to_string)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default().to_string_lossy().to_string());
     let python = step.get("pythonEnvironment").filter(|value| !value.is_null());
     let settings = store.get("settings");
     let preferred_shell = settings.get("preferredShell").and_then(Value::as_str).unwrap_or(crate::store::default_shell());
     let node_ca = settings.get("nodeCaCertificate").and_then(Value::as_str);
     let invocation = crate::shell::invocation(preferred_shell, shell_line);
     let env = crate::shell::build_env(python, node_ca, true);
+    let env_remove = crate::shell::env_removals(python);
 
     let output_app = app.clone();
     let output_store = Arc::clone(store);
@@ -379,10 +401,11 @@ pub(crate) fn spawn_step(
             id: session_id,
             shell: &invocation.shell,
             args: invocation.args,
-            cwd,
+            cwd: &cwd,
             cols: 120,
             rows: 30,
             env: &env,
+            env_remove: &env_remove,
         },
         Arc::new(move |_id: &str, chunk: &str| {
             let _ = output_store.update_entry("terminals", &output_id, |entry| {
@@ -468,7 +491,7 @@ pub(crate) fn run_command(app: &AppHandle, backend: &Backend, command_id: &str, 
     let steps = plan.get("steps").and_then(Value::as_array).cloned().unwrap_or_default();
     let step = steps.first().cloned().unwrap_or(Value::Null);
     let created = now_ms() as u64;
-    let session_id = new_id("tauri-session");
+    let session_id = new_id("session");
     let session = json!({
         "id": session_id,
         "projectId": null,
@@ -532,11 +555,7 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
             store.set_ui_state(&arg(0));
             Ok(Value::Null)
         }
-        "groups.list" => {
-            let mut groups = store.array("groups");
-            groups.sort_by_key(|group| group.get("order").and_then(Value::as_i64).unwrap_or(0));
-            Ok(json!(groups))
-        }
+        "groups.list" => Ok(json!(crate::workspaces::sort_by_order(store.array("groups")))),
         "groups.create" => {
             let input = arg(0);
             let name = input.get("name").and_then(Value::as_str).unwrap_or_default().trim().to_string();
@@ -548,7 +567,7 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
                 "id": new_id("group"),
                 "name": name,
                 "order": groups.len(),
-                "color": input.get("color").cloned().unwrap_or(Value::Null)
+                "color": crate::workspaces::normalize_group_color(input.get("color"))?
             });
             groups.push(group.clone());
             store.set("groups", json!(groups));
@@ -557,43 +576,40 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
         "groups.update" => {
             let input = arg(0);
             let id = input.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-            let mut updated = Value::Null;
-            if store
-                .update_entry("groups", &id, |entry| {
-                    if let Some(name) = input.get("name").and_then(Value::as_str).map(str::trim).filter(|name| !name.is_empty()) {
-                        entry["name"] = json!(name);
-                    }
-                    if input.get("color").is_some() {
-                        entry["color"] = input.get("color").cloned().unwrap_or(Value::Null);
-                    }
-                    updated = entry.clone();
-                })
-                .is_some()
-            {
-                store.set("groups", json!(store.array("groups")));
-            }
-            Ok(updated)
+            let color = if input.get("color").is_some() {
+                Some(crate::workspaces::normalize_group_color(input.get("color"))?)
+            } else {
+                None
+            };
+            let Some(current) = store.array("groups").into_iter().find(|group| group.get("id").and_then(Value::as_str) == Some(id.as_str())) else {
+                return Ok(Value::Null);
+            };
+            let name = match input.get("name").and_then(Value::as_str) {
+                Some(name) if name.trim().is_empty() => return Err("Group name cannot be empty.".to_string()),
+                Some(name) => name.trim().to_string(),
+                None => current.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
+            };
+            let next = json!({
+                "id": current.get("id").cloned().unwrap_or(Value::Null),
+                "name": name,
+                "order": current.get("order").cloned().unwrap_or(json!(0)),
+                "color": color.unwrap_or_else(|| current.get("color").cloned().unwrap_or(Value::Null))
+            });
+            let groups: Vec<Value> = store.array("groups").into_iter().map(|group| if group.get("id") == next.get("id") { next.clone() } else { group }).collect();
+            store.set("groups", json!(groups));
+            Ok(next)
         }
         "groups.delete" => {
             let id = arg_str(0);
             let groups: Vec<Value> = store.array("groups").into_iter().filter(|group| group.get("id").and_then(Value::as_str) != Some(id.as_str())).collect();
-            store.set("groups", json!(groups));
-            let mut workspaces = store.array("workspaces");
-            for workspace in &mut workspaces {
-                if workspace.get("groupId").and_then(Value::as_str) == Some(id.as_str()) {
-                    workspace["groupId"] = Value::Null;
-                }
-            }
+            store.set("groups", json!(crate::workspaces::reorder_groups(groups, &[])));
+            let workspaces = crate::workspaces::ungroup_workspaces(store.array("workspaces"), &id);
             store.set("workspaces", json!(workspaces.clone()));
             Ok(json!(workspaces))
         }
         "groups.reorder" => {
             let ids = string_paths(arg(0).get("ids"));
-            let mut groups = store.array("groups");
-            groups.sort_by_key(|group| ids.iter().position(|id| Some(id.as_str()) == group.get("id").and_then(Value::as_str)).unwrap_or(usize::MAX));
-            for (index, group) in groups.iter_mut().enumerate() {
-                group["order"] = json!(index);
-            }
+            let groups = crate::workspaces::reorder_groups(store.array("groups"), &ids);
             store.set("groups", json!(groups.clone()));
             Ok(json!(groups))
         }
@@ -614,31 +630,27 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
         "workspaces.move" => {
             let input = arg(0);
             let id = input.get("workspaceId").and_then(Value::as_str).unwrap_or_default().to_string();
-            let group = input.get("groupId").cloned().unwrap_or(Value::Null);
-            let index = input.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let mut workspaces = store.array("workspaces");
-            let Some(position) = workspaces.iter().position(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str())) else {
-                return Err(format!("Workspace not found: {id}"));
-            };
-            let mut workspace = workspaces.remove(position);
-            workspace["groupId"] = group.clone();
-            let mut siblings: Vec<usize> = workspaces
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| entry.get("groupId").cloned().unwrap_or(Value::Null) == group)
-                .map(|(index, _)| index)
-                .collect();
-            siblings.sort_by_key(|index| workspaces[*index].get("order").and_then(Value::as_i64).unwrap_or(0));
-            let insert_at = siblings.get(index).copied().unwrap_or(workspaces.len());
-            workspaces.insert(insert_at, workspace);
-            for (order, entry) in workspaces.iter_mut().enumerate() {
-                entry["order"] = json!(order);
+            let group = input.get("groupId").and_then(Value::as_str);
+            if let Some(group) = group {
+                if !store.array("groups").iter().any(|entry| entry.get("id").and_then(Value::as_str) == Some(group)) {
+                    return Err(format!("Unknown group: {group}"));
+                }
             }
-            store.set("workspaces", json!(workspaces.clone()));
-            Ok(json!(workspaces))
+            let index = input.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            if !store.array("workspaces").iter().any(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+                return Err(format!("Workspace not found: {id}"));
+            }
+            let moved = crate::workspaces::move_workspace(store.array("workspaces"), &id, group, index);
+            store.set("workspaces", json!(moved));
+            Ok(json!(store.array("workspaces")))
         }
         "workspaces.remove" => {
             let id = arg_str(0);
+            for session in store.array("terminals").iter().filter(|session| session.get("workspaceId").and_then(Value::as_str) == Some(id.as_str())) {
+                if let Some(session_id) = session.get("id").and_then(Value::as_str) {
+                    let _ = backend.pty.kill(session_id);
+                }
+            }
             store.remove_entry("workspaces", &id);
             let terminals: Vec<Value> = store.array("terminals").into_iter().filter(|terminal| terminal.get("workspaceId").and_then(Value::as_str) != Some(id.as_str())).collect();
             store.set("terminals", json!(terminals));
@@ -778,14 +790,8 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
                 let Some(root) = candidate.get("rootPath").and_then(Value::as_str) else { continue };
                 let existing = store.array("workspaces").into_iter().find(|workspace| workspace.get("rootPath").and_then(Value::as_str) == Some(root));
                 let target_group = existing.as_ref().and_then(|workspace| workspace.get("groupId").cloned()).or_else(|| group_id.clone().map(Value::String)).unwrap_or(Value::Null);
-                let order = existing.as_ref().and_then(|workspace| workspace.get("order").cloned()).unwrap_or_else(|| {
-                    let next = store.array("workspaces").iter()
-                        .filter(|workspace| workspace.get("groupId").cloned().unwrap_or(Value::Null) == target_group)
-                        .filter_map(|workspace| workspace.get("order").and_then(Value::as_i64))
-                        .max()
-                        .unwrap_or(-1) + 1;
-                    json!(next)
-                });
+                let order = existing.as_ref().and_then(|workspace| workspace.get("order").cloned())
+                    .unwrap_or_else(|| json!(crate::workspaces::next_order_in_group(&store.array("workspaces"), target_group.as_str())));
                 let scanned = crate::scan::scan_workspace(root, target_group.as_str());
                 let mut workspace = scanned;
                 workspace["groupId"] = target_group;
@@ -808,10 +814,21 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
             .into_iter()
             .find(|entry| entry.get("id").and_then(Value::as_str) == Some(arg_str(0).as_str()))
             .unwrap_or(Value::Null)),
-        "workspaces.setOpenTarget" => Ok(store
-            .update_entry("workspaces", &arg_str(0), |entry| entry["openTarget"] = arg(1))
-            .unwrap_or(Value::Null)),
+        "workspaces.setOpenTarget" => {
+            let target = arg(1);
+            let valid = target.is_null() || target.as_str().map(|value| ["cursor", "vscode", "folder", "terminal"].contains(&value)).unwrap_or(false);
+            if !valid {
+                return Err("Invalid Open target.".to_string());
+            }
+            Ok(store
+                .update_entry("workspaces", &arg_str(0), |entry| entry["openTarget"] = target)
+                .unwrap_or(Value::Null))
+        }
         "workspaces.startupRescan" => {
+            static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Ok(Value::Null);
+            }
             let store = Arc::clone(store);
             let app = app.clone();
             std::thread::spawn(move || {
@@ -907,8 +924,8 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
         "terminals.pauseGroup" => Ok(json!(pause_group(backend, &arg_str(0)))),
         "terminals.resumeGroup" => resume_group(app, backend, &arg_str(0)),
         "terminals.killGroup" => Ok(json!(kill_group(backend, &arg_str(0)))),
-        "commands.run" => run_command(app, backend, &arg(0).get("commandId").and_then(Value::as_str).unwrap_or_default().to_string(), arg(0).get("worktreePath").and_then(Value::as_str)),
-        "docker.run" => run_command(app, backend, &arg(0).get("commandId").and_then(Value::as_str).unwrap_or_default().to_string(), arg(0).get("worktreePath").and_then(Value::as_str)),
+        "commands.run" => run_command(app, backend, arg(0).get("commandId").and_then(Value::as_str).unwrap_or_default(), arg(0).get("worktreePath").and_then(Value::as_str)),
+        "docker.run" => run_command(app, backend, arg(0).get("commandId").and_then(Value::as_str).unwrap_or_default(), arg(0).get("worktreePath").and_then(Value::as_str)),
         "commands.runCustom" => {
             let input = arg(0);
             let id = format!(
@@ -929,6 +946,7 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
             for session in store.array("terminals") {
                 if let Some(id) = session.get("id").and_then(Value::as_str) {
                     let _ = backend.pty.kill(id);
+                    let _ = store.update_entry("terminals", id, |entry| entry["status"] = json!("stopped"));
                 }
             }
             Ok(json!(terminal_sessions(store)))
@@ -967,15 +985,10 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
         "git.convertRepoToWorktrees" => {
             let id = arg_str(0);
             let workspace = find_workspace(store, &id)?;
-            let root = workspace.get("rootPath").and_then(Value::as_str).unwrap_or_default();
-            let worktrees_root = crate::git::convert_repo_to_worktrees(root, None)?;
-            let worktrees = crate::git::list_worktrees(root);
-            let updated = store
-                .update_entry("workspaces", &id, |entry| {
-                    entry["gitWorktreesRoot"] = json!(worktrees_root);
-                    entry["gitWorktrees"] = json!(worktrees);
-                })
-                .unwrap_or(workspace);
+            let root = workspace.get("rootPath").and_then(Value::as_str).unwrap_or_default().to_string();
+            let worktrees_root = crate::git::convert_repo_to_worktrees(&root, None)?;
+            let _ = store.update_entry("workspaces", &id, |entry| entry["gitWorktreesRoot"] = json!(worktrees_root));
+            let updated = rescan_workspace(store, &id)?;
             Ok(json!({ "workspace": updated, "worktreesRoot": worktrees_root }))
         }
         "git.createWorktree" => {
@@ -987,14 +1000,11 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
                 .get("gitWorktreesRoot")
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                .unwrap_or_else(|| crate::git::default_worktrees_root(root));
+                .ok_or("Set up worktrees for this repository before adding a branch checkout.")?;
             let branch = input.get("branch").and_then(Value::as_str).unwrap_or_default();
             let create_branch = input.get("createBranch").and_then(Value::as_bool).unwrap_or(false);
             let worktree_path = crate::git::create_worktree(root, &worktrees_root, branch, create_branch)?;
-            let worktrees = crate::git::list_worktrees(root);
-            let updated = store
-                .update_entry("workspaces", &id, |entry| entry["gitWorktrees"] = json!(worktrees))
-                .unwrap_or(workspace);
+            let updated = rescan_workspace(store, &id)?;
             Ok(json!({ "workspace": updated, "worktreePath": worktree_path }))
         }
         "git.removeWorktree" => {
@@ -1002,13 +1012,13 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
             let id = input.get("workspaceId").and_then(Value::as_str).unwrap_or_default().to_string();
             let worktree = input.get("worktreePath").and_then(Value::as_str).unwrap_or_default().to_string();
             let workspace = find_workspace(store, &id)?;
+            if running_cleanups().lock().unwrap().contains(&id) {
+                return Err("Wait for the running cleanup to finish.".to_string());
+            }
             let root = workspace.get("rootPath").and_then(Value::as_str).unwrap_or_default();
             crate::git::remove_worktree(root, &worktree, false)?;
-            forget_removed_worktrees(store, backend, &id, &[worktree.clone()]);
-            let worktrees = crate::git::list_worktrees(root);
-            let updated = store
-                .update_entry("workspaces", &id, |entry| entry["gitWorktrees"] = json!(worktrees))
-                .unwrap_or(workspace);
+            forget_removed_worktrees(store, backend, &id, std::slice::from_ref(&worktree));
+            let updated = rescan_workspace(store, &id)?;
             Ok(json!({ "workspace": updated, "worktreePath": worktree }))
         }
 
@@ -1016,6 +1026,7 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
             let input = arg(0);
             let id = input.get("workspaceId").and_then(Value::as_str).unwrap_or_default().to_string();
             let workspace = find_workspace(store, &id)?;
+            let _cleanup = CleanupGuard::acquire(&id)?;
             let root = workspace.get("rootPath").and_then(Value::as_str).unwrap_or_default().to_string();
             let mut protect = vec![root.clone()];
             protect.extend(string_paths(input.get("protectPaths")));
@@ -1055,10 +1066,7 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
                 }),
             );
             forget_removed_worktrees(store, backend, &id, &result.removed_paths);
-            let worktrees = crate::git::list_worktrees(&root);
-            let updated = store
-                .update_entry("workspaces", &id, |entry| entry["gitWorktrees"] = json!(worktrees))
-                .unwrap_or(workspace);
+            let updated = rescan_workspace(store, &id).unwrap_or(workspace);
             Ok(json!({
                 "workspace": updated,
                 "removedPaths": result.removed_paths,

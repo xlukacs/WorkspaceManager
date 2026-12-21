@@ -9,7 +9,7 @@ shared model and the `wsm` CLI stay TypeScript.
 - `src-tauri/` - Rust backend: `main.rs` (window, store, CLI endpoint),
   `ipc.rs` (the channel surface the renderer calls), `pty.rs` (consoles),
   `store.rs` (workspace-manager.json), `git.rs`, `commands.rs`, `scan.rs`,
-  `shell.rs`, `cli_server.rs`.
+  `shell.rs`, `buffer.rs`, `workspaces.rs`, `cli_server.rs`.
 - `src/renderer/` - unchanged React UI. `src/renderer/src/tauri/workspaceApi.ts`
   implements the `WorkspaceApi` contract over Tauri `invoke`/`listen` and is
   installed before the app mounts.

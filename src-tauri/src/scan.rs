@@ -240,16 +240,18 @@ fn python_name_from_pyproject(text: &str) -> Option<String> {
     None
 }
 
-fn package_manager(path: &str, manifest: Option<&Value>) -> &'static str {
+fn package_manager(path: &str, manifest: Option<&Value>, fallback: &str) -> String {
     if let Some(field) = manifest.and_then(|manifest| manifest.get("packageManager")).and_then(Value::as_str) {
-        if field.starts_with("pnpm") { return "pnpm"; }
-        if field.starts_with("yarn") { return "yarn"; }
-        if field.starts_with("npm") { return "npm"; }
+        if field.starts_with("pnpm") { return "pnpm".to_string(); }
+        if field.starts_with("yarn") { return "yarn".to_string(); }
+        if field.starts_with("npm") { return "npm".to_string(); }
     }
-    if exists(&join(path, &["pnpm-lock.yaml"])) { return "pnpm"; }
-    if exists(&join(path, &["yarn.lock"])) { return "yarn"; }
-    if exists(&join(path, &["package-lock.json"])) || exists(&join(path, &["npm-shrinkwrap.json"])) { return "npm"; }
-    if manifest.is_some() { "npm" } else { "unknown" }
+    if exists(&join(path, &["pnpm-lock.yaml"])) { return "pnpm".to_string(); }
+    if exists(&join(path, &["yarn.lock"])) { return "yarn".to_string(); }
+    if exists(&join(path, &["package-lock.json"])) || exists(&join(path, &["npm-shrinkwrap.json"])) { return "npm".to_string(); }
+    // Nested packages inherit the repository's manager, like the TypeScript
+    // helper walking up to the parent manifest.
+    if manifest.is_some() { fallback.to_string() } else { "unknown".to_string() }
 }
 
 // ---------------------------------------------------------------------------
@@ -262,7 +264,7 @@ fn should_ignore(name: &str) -> bool {
 fn walk_directories(root: &str, excluded: &[String]) -> Vec<String> {
     let mut found = Vec::new();
     let mut pending = vec![root.to_string()];
-    for _depth in 0..=MAX_DEPTH {
+    for _depth in 0..MAX_DEPTH {
         let mut children = Vec::new();
         for directory in pending {
             let Ok(entries) = fs::read_dir(&directory) else { continue };
@@ -346,7 +348,7 @@ fn declared_dirs(root: &str, patterns: &[String], excluded: &[String]) -> std::c
     found
 }
 
-fn project(path: &str, root: &str, is_root: bool, is_declared: bool, patterns_empty: bool) -> Option<Value> {
+fn project(path: &str, root: &str, is_root: bool, is_declared: bool, patterns_empty: bool, root_manager: &str) -> Option<Value> {
     let manifest = read_json(Path::new(&join(path, &["package.json"])));
     let files: Vec<String> = fs::read_dir(path).ok().map(|entries| entries.flatten().filter(|entry| entry.file_type().map(|kind| kind.is_file()).unwrap_or(false)).map(|entry| entry.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
     let has = |file: &str| files.iter().any(|entry| entry == file);
@@ -386,7 +388,7 @@ fn project(path: &str, root: &str, is_root: bool, is_declared: bool, patterns_em
         "relativePath": relative_path(root, path),
         "capabilities": capabilities,
         "source": if is_root { "root" } else if is_declared { "declared" } else { "scanned" },
-        "packageManager": if node { json!(package_manager(path, manifest.as_ref())) } else { Value::Null },
+        "packageManager": if node { json!(package_manager(path, manifest.as_ref(), root_manager)) } else { Value::Null },
         "scripts": scripts,
         "docker": if docker_marker { docker_config(path) } else { Value::Null },
         "python": if python { json!({ "venvRelativePath": venv, "installSource": install_source }) } else { Value::Null }
@@ -407,6 +409,7 @@ pub fn discover_projects(root_path: &str) -> Vec<Value> {
     let directories = walk_directories(&root, &excluded);
     let declared = declared_dirs(&root, &patterns, &excluded);
     let patterns_empty = patterns.is_empty();
+    let root_manager = package_manager(&root, manifest.as_ref(), "npm");
     let mut all_directories = directories.clone();
     for path in &declared {
         if !all_directories.contains(path) {
@@ -415,9 +418,9 @@ pub fn discover_projects(root_path: &str) -> Vec<Value> {
     }
     let mut projects: Vec<Value> = all_directories
         .iter()
-        .filter_map(|path| project(path, &root, false, declared.contains(path), patterns_empty))
+        .filter_map(|path| project(path, &root, false, declared.contains(path), patterns_empty, &root_manager))
         .collect();
-    if let Some(root_project) = project(&root, &root, true, false, patterns_empty) {
+    if let Some(root_project) = project(&root, &root, true, false, patterns_empty, &root_manager) {
         projects.push(root_project);
     }
     projects.sort_by(|left, right| {

@@ -290,10 +290,17 @@ fn decode_state(raw: Value) -> Result<Value, String> {
     let groups = state.get("groups").and_then(Value::as_array).cloned().unwrap_or_default();
     let workspaces = state.get("workspaces").and_then(Value::as_array).cloned().unwrap_or_default();
     let terminals = state.get("terminals").and_then(Value::as_array).cloned().unwrap_or_default();
+    // The Electron store always handed out workspaces sorted by order/name.
+    let mut workspaces: Vec<Value> = workspaces.into_iter().map(normalize_workspace).collect();
+    workspaces.sort_by(|left, right| {
+        let order = |workspace: &Value| workspace.get("order").and_then(Value::as_i64).unwrap_or(0);
+        let name = |workspace: &Value| workspace.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+        order(left).cmp(&order(right)).then_with(|| name(left).cmp(&name(right)))
+    });
     Ok(json!({
         "version": STORE_VERSION,
         "groups": groups.into_iter().map(normalize_group).collect::<Vec<_>>(),
-        "workspaces": workspaces.into_iter().map(normalize_workspace).collect::<Vec<_>>(),
+        "workspaces": workspaces,
         "terminals": terminals.into_iter().map(normalize_terminal).collect::<Vec<_>>(),
         "migrationNotes": state.get("migrationNotes").cloned().unwrap_or(json!([])),
         "ui": normalize_ui(state.get("ui")),
@@ -410,6 +417,8 @@ pub struct Store {
     state: Arc<Mutex<Value>>,
     generation: Arc<AtomicU64>,
     timer_running: Arc<AtomicBool>,
+    /// Serializes file writes so an older snapshot cannot land after a newer one.
+    save_lock: Arc<Mutex<()>>,
 }
 
 impl Store {
@@ -436,6 +445,13 @@ impl Store {
                         if version < 12 && version > 0 {
                             backup_before_migration(&path);
                         }
+                        if version > STORE_VERSION {
+                            // Never let a newer app's store be overwritten silently.
+                            let backup = path.with_file_name("workspace-manager.unsupported.json");
+                            if !backup.exists() {
+                                let _ = fs::copy(&path, backup);
+                            }
+                        }
                         normalize_state(parsed)
                     }
                     Err(error) => {
@@ -451,6 +467,7 @@ impl Store {
             state: Arc::new(Mutex::new(state)),
             generation: Arc::new(AtomicU64::new(0)),
             timer_running: Arc::new(AtomicBool::new(false)),
+            save_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -461,6 +478,7 @@ impl Store {
             state: Arc::new(Mutex::new(default_state())),
             generation: Arc::new(AtomicU64::new(0)),
             timer_running: Arc::new(AtomicBool::new(false)),
+            save_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -509,10 +527,14 @@ impl Store {
     /// UiState restored against the current groups and workspaces, like
     /// normalizeUiState in src/shared/navigation.ts.
     pub fn get_ui_state(&self) -> Value {
+        self.normalize_ui_state(self.get("ui"))
+    }
+
+    fn normalize_ui_state(&self, ui: Value) -> Value {
         let groups = self.array("groups");
         let workspaces = self.array("workspaces");
         let group_ids: Vec<String> = groups.iter().filter_map(|group| group.get("id").and_then(Value::as_str).map(str::to_string)).collect();
-        let mut ui = normalize_ui(Some(&self.get("ui")));
+        let mut ui = normalize_ui(Some(&ui));
         let selected = ui.get("selectedWorkspaceId").and_then(Value::as_str)
             .filter(|id| workspaces.iter().any(|workspace| workspace.get("id").and_then(Value::as_str) == Some(id)))
             .map(str::to_string)
@@ -556,10 +578,7 @@ impl Store {
     }
 
     pub fn set_ui_state(&self, ui: &Value) {
-        // Persist the raw selection, then read it back through the normalizer.
-        self.set("ui", ui.clone());
-        let normalized = self.get_ui_state();
-        self.set("ui", normalized);
+        self.set("ui", self.normalize_ui_state(ui.clone()));
     }
 
     pub fn set(&self, key: &str, value: Value) {
@@ -579,6 +598,7 @@ impl Store {
 
     /// Atomic write: a temp file next to the store, then rename over it.
     pub fn save(&self) {
+        let _guard = self.save_lock.lock().unwrap();
         let state = self.state.lock().unwrap().clone();
         if let Err(error) = write_state(&self.path, &state) {
             eprintln!("[store] could not persist {}: {error}", self.path.display());
@@ -651,7 +671,7 @@ fn write_state(path: &Path, state: &Value) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let raw = serde_json::to_string_pretty(state).map_err(|error| error.to_string())?;
-    let temporary = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    let temporary = path.with_extension(format!("json.tmp-{}-{}", std::process::id(), temporary_counter()));
     fs::write(&temporary, raw).map_err(|error| error.to_string())?;
     #[cfg(unix)]
     {
@@ -662,6 +682,11 @@ fn write_state(path: &Path, state: &Value) -> Result<(), String> {
         let _ = fs::remove_file(&temporary);
         error.to_string()
     })
+}
+
+fn temporary_counter() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
 fn backup_before_migration(path: &Path) {
@@ -694,7 +719,7 @@ pub fn write_window_bounds(store: &Store, bounds: Value) {
     let Some(directory) = store.path().parent().map(Path::to_path_buf) else { return };
     let _ = fs::create_dir_all(&directory);
     let path = directory.join(WINDOW_STATE_FILE);
-    let temporary = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    let temporary = path.with_extension(format!("json.tmp-{}-{}", std::process::id(), temporary_counter()));
     if fs::write(&temporary, json!({ "bounds": bounds }).to_string()).is_ok() {
         let _ = fs::rename(&temporary, path);
     }
@@ -792,6 +817,28 @@ mod tests {
         let updated = store.update_settings(&json!({ "nodeCaCertificate": certificate.to_string_lossy() })).unwrap();
         assert_eq!(updated["nodeCaCertificate"], json!(certificate.to_string_lossy()));
         assert_eq!(store.get_settings()["nodeCaCertificate"], json!(certificate.to_string_lossy()));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn concurrent_writes_leave_a_valid_file() {
+        let (store, path) = temp_store(None);
+        let handles: Vec<_> = (0..8)
+            .map(|worker| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    for entry in 0..25 {
+                        store.set("groups", json!([{ "id": format!("g{worker}-{entry}") }]));
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(saved["groups"].is_array());
+        assert_eq!(saved["version"], json!(STORE_VERSION));
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

@@ -114,7 +114,7 @@ function AppContent() {
         </div>
         <h1>Renderer bridge unavailable.</h1>
         <p className="muted">
-          The Electron preload script did not load, so the workspace UI cannot talk to the main process.
+          The desktop bridge did not load, so the workspace UI cannot talk to the backend.
         </p>
       </div>
     )

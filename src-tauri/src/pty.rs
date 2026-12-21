@@ -47,6 +47,7 @@ pub struct SpawnOptions<'a> {
     pub cols: u16,
     pub rows: u16,
     pub env: &'a [(String, String)],
+    pub env_remove: &'a [String],
 }
 
 /// Cloneable handle: sessions live behind an Arc so chain runners and the
@@ -76,6 +77,9 @@ impl PtyManager {
         command.cwd(options.cwd);
         for (key, value) in options.env {
             command.env(key, value);
+        }
+        for key in options.env_remove {
+            command.env_remove(key);
         }
 
         let mut child = pair.slave.spawn_command(command).map_err(|error| error.to_string())?;
@@ -128,8 +132,11 @@ impl PtyManager {
             .unwrap()
             .remove(id)
             .ok_or_else(|| format!("Unknown pty: {id}"))?;
-        session.killer.kill().map_err(|error| error.to_string())?;
+        // Kill the tree first: on Windows ClosePseudoConsole can block until
+        // every attached process exits (processTree.ts documents this).
         kill_process_tree(session.pid);
+        // The child is usually gone already; closing the pty is best-effort.
+        let _ = session.killer.kill();
         Ok(())
     }
 
@@ -163,7 +170,7 @@ mod tests {
         let env = vec![("TERM".to_string(), "xterm-256color".to_string()), ("PS1".to_string(), "$ ".to_string())];
         manager
             .spawn(
-                SpawnOptions { id, shell: "bash", args: args.iter().map(|arg| arg.to_string()).collect(), cwd: "/tmp", cols: 80, rows: 24, env: &env },
+                SpawnOptions { id, shell: "bash", args: args.iter().map(|arg| arg.to_string()).collect(), cwd: "/tmp", cols: 80, rows: 24, env: &env, env_remove: &[] },
                 Arc::new(move |_id, chunk| collected.lock().unwrap().push_str(chunk)),
                 Arc::new(move |_id, code| {
                     let _ = exit_tx.send(code);

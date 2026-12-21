@@ -7,6 +7,7 @@ mod pty;
 mod scan;
 mod shell;
 mod store;
+mod workspaces;
 
 use ipc::Backend;
 use pty::PtyManager;
@@ -95,7 +96,7 @@ fn pty_spawn(app: AppHandle, manager: State<'_, PtyManager>, id: String, shell: 
     let output_app = app.clone();
     let exit_app = app.clone();
     manager.spawn(
-        pty::SpawnOptions { id: &id, shell: &invocation.shell, args: invocation.args, cwd: &cwd, cols, rows, env: &env },
+        pty::SpawnOptions { id: &id, shell: &invocation.shell, args: invocation.args, cwd: &cwd, cols, rows, env: &env, env_remove: &[] },
         Arc::new(move |id: &str, chunk: &str| {
             let _ = output_app.emit("pty://output", serde_json::json!({ "id": id, "chunk": chunk }));
         }),
@@ -152,6 +153,14 @@ fn restore_window_state(window: &tauri::WebviewWindow, store: &Store) {
 
 fn persist_window_state(window: &tauri::WebviewWindow, store: &Store) {
     let is_maximized = window.is_maximized().unwrap_or(false);
+    if is_maximized {
+        // Keep the normal bounds so unmaximizing after a restart is sane.
+        if let Some(mut bounds) = store::read_window_bounds(store) {
+            bounds["isMaximized"] = serde_json::json!(true);
+            store::write_window_bounds(store, bounds);
+            return;
+        }
+    }
     let size = window.inner_size().unwrap_or_default();
     let position = window.outer_position().unwrap_or_default();
     let scale = window.scale_factor().unwrap_or(1.0);
@@ -221,7 +230,7 @@ fn main() {
                 let save_store = window_store.clone();
                 let save_window = window.clone();
                 window.on_window_event(move |event| {
-                    if matches!(event, tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed) {
+                    if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
                         persist_window_state(&save_window, &save_store);
                         save_store.flush();
                     }
@@ -233,6 +242,9 @@ fn main() {
         .expect("error while running the app")
         .run(move |handle, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(window) = handle.get_webview_window("main") {
+                    persist_window_state(&window, &shutdown_backend.store);
+                }
                 if let Some(server) = handle.try_state::<cli_server::CliServer>() {
                     server.close();
                 }

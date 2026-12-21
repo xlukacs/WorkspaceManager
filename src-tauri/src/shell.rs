@@ -39,8 +39,9 @@ fn user_path_entries() -> Vec<String> {
     // Newest nvm Node first, like the TypeScript helper.
     let versions = format!("{home}/.nvm/versions/node");
     if let Ok(read) = std::fs::read_dir(&versions) {
+        let version_key = |name: &str| -> Vec<u64> { name.trim_start_matches('v').split('.').map(|part| part.parse().unwrap_or(0)).collect() };
         let mut names: Vec<String> = read.flatten().filter(|entry| entry.path().is_dir()).map(|entry| entry.file_name().to_string_lossy().to_string()).collect();
-        names.sort();
+        names.sort_by_key(|name| version_key(name));
         names.reverse();
         entries.extend(names.into_iter().map(|name| format!("{versions}/{name}/bin")).filter(|entry| Path::new(entry).exists()));
     }
@@ -84,13 +85,17 @@ pub fn build_env(python: Option<&Value>, node_ca: Option<&str>, interactive: boo
             path = format!("{scripts}{separator}{path}");
             env.push(("VIRTUAL_ENV".into(), python.get("rootPath").and_then(Value::as_str).unwrap_or_default().to_string()));
         }
-        env.push(("PYTHONHOME".into(), String::new()));
     }
     env.push((path_key.clone(), path.clone()));
     if path_key != "PATH" {
         env.push(("PATH".into(), path));
     }
     env
+}
+
+/// Environment variables an active Python environment should not inherit.
+pub fn env_removals(python: Option<&Value>) -> Vec<String> {
+    if python.is_some() { vec!["PYTHONHOME".to_string()] } else { Vec::new() }
 }
 
 /// The shell and arguments that run one command line (a script or a stored command).

@@ -181,6 +181,9 @@ impl LeaseManager {
             if leases.iter().any(|lease| lease.state == "started" && Self::conflicts(lease, &candidate)) {
                 continue;
             }
+            for workspace in &candidate.workspace_ids {
+                ipc::stop_workspace(backend, workspace);
+            }
             if let Some(entry) = leases.iter_mut().find(|entry| entry.id == candidate.id) {
                 entry.state = "started";
                 entry.started_at = Some(now);
@@ -200,6 +203,9 @@ impl LeaseManager {
         let blocked = leases.iter().any(|entry| entry.state == "started" && Self::conflicts(entry, &lease))
             || self.operations.lock().unwrap().contains(&lease.scope);
         if !blocked {
+            for workspace in &lease.workspace_ids {
+                ipc::stop_workspace(backend, workspace);
+            }
             lease.state = "started";
             lease.started_at = Some(now_ms());
             lease.expires_at = Some(now_ms() + lease.lease_ms);
@@ -209,6 +215,12 @@ impl LeaseManager {
             let entry = leases.last().unwrap();
             Self::position(&leases, entry)
         };
+        // Bound completed-token history without evicting live reservations.
+        if leases.len() > 1000 {
+            let excess = leases.len() - 1000;
+            let finished: Vec<String> = leases.iter().filter(|lease| lease.state == "released" || lease.state == "expired").take(excess).map(|lease| lease.id.clone()).collect();
+            leases.retain(|lease| !finished.contains(&lease.id));
+        }
         let entry = leases.last().unwrap();
         entry.to_json(position)
     }
@@ -277,6 +289,8 @@ impl LeaseManager {
                 if operations.contains(scope) {
                     return Err("Another CLI operation controls this environment. Retry when it completes.".into());
                 }
+            }
+            for scope in &scopes {
                 operations.insert(scope.clone());
             }
         }
@@ -338,6 +352,42 @@ fn group_or_create(store: &Store, query: &str) -> Result<Value, String> {
             Ok(created)
         }
         Err(error) => Err(error),
+    }
+}
+
+fn command_matches(command: &Value, query: &str) -> bool {
+    let id = command.get("id").and_then(Value::as_str).unwrap_or_default();
+    let title = command.get("title").and_then(Value::as_str).unwrap_or_default();
+    let name = command.get("name").and_then(Value::as_str).unwrap_or_default();
+    id == query || title.eq_ignore_ascii_case(query) || name.eq_ignore_ascii_case(query)
+}
+
+/// `wsm run <command-id>` may omit the workspace: find the one that owns it.
+fn workspace_for_command(store: &Store, query: &str) -> Result<Value, String> {
+    let matches: Vec<Value> = store
+        .array("workspaces")
+        .into_iter()
+        .filter(|workspace| {
+            crate::commands::list_commands(workspace)
+                .get("groups")
+                .and_then(Value::as_array)
+                .map(|groups| groups.iter().any(|group| {
+                    group.get("commands").and_then(Value::as_array).map(|commands| commands.iter().any(|command| command_matches(command, query))).unwrap_or(false)
+                }))
+                .unwrap_or(false)
+        })
+        .collect();
+    match matches.len() {
+        0 => Err(format!("Unknown command: {query}")),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        _ => Err(format!("Ambiguous command: {query}")),
+    }
+}
+
+fn workspace_for_request(store: &Store, request: &Value, query: &str) -> Result<Value, String> {
+    match request.get("workspace").and_then(Value::as_str) {
+        Some(workspace) => find_workspace(store, workspace),
+        None => workspace_for_command(store, query),
     }
 }
 
@@ -480,6 +530,52 @@ fn start_custom(app: &AppHandle, backend: &ipc::Backend, leases: &LeaseManager, 
     })
 }
 
+/// The CLI's RunCommandResult shape, built from the stored console session.
+fn run_result(session: &Value, timed_out: bool) -> Value {
+    let exit_code = session.get("exitCode").and_then(Value::as_i64).unwrap_or(if timed_out { 124 } else { 0 });
+    json!({
+        "commandId": session.get("commandId").cloned().unwrap_or(Value::Null),
+        "title": session.get("title").cloned().unwrap_or(Value::Null),
+        "longRunning": false,
+        "timedOut": timed_out,
+        "exitCode": if timed_out { 124 } else { exit_code },
+        "steps": [{
+            "title": session.get("title").cloned().unwrap_or(Value::Null),
+            "cwd": session.get("cwd").cloned().unwrap_or(Value::Null),
+            "shellLine": session.get("shellLine").cloned().unwrap_or(Value::Null),
+            "exitCode": if timed_out { 124 } else { exit_code },
+            "output": session.get("buffer").cloned().unwrap_or(json!("")),
+            "timedOut": timed_out
+        }]
+    })
+}
+
+/// Wait for a console started by `wsm run` to finish (the CLI expects the
+/// exit code and output, unlike `wsm start`).
+fn wait_for_session(store: &Store, pty: &crate::pty::PtyManager, session_id: &str, timeout_ms: u64) -> Result<Value, String> {
+    let deadline = now_ms() + timeout_ms;
+    loop {
+        let session = store
+            .array("terminals")
+            .into_iter()
+            .find(|session| session.get("id").and_then(Value::as_str) == Some(session_id))
+            .ok_or("The console disappeared before it finished.")?;
+        if session.get("status").and_then(Value::as_str) != Some("running") {
+            return Ok(run_result(&session, false));
+        }
+        if now_ms() >= deadline {
+            let _ = pty.kill(session_id);
+            let _ = store.update_entry("terminals", session_id, |entry| {
+                entry["status"] = json!("stopped");
+                entry["exitCode"] = json!(124);
+            });
+            let session = store.array("terminals").into_iter().find(|session| session.get("id").and_then(Value::as_str) == Some(session_id)).unwrap_or(session);
+            return Ok(run_result(&session, true));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn dispatch(app: &AppHandle, backend: &ipc::Backend, leases: &LeaseManager, request: &Value) -> Result<Value, String> {
     let action = request.get("action").and_then(Value::as_str).unwrap_or_default();
     let changed = |session: Option<&str>| {
@@ -552,7 +648,7 @@ fn dispatch(app: &AppHandle, backend: &ipc::Backend, leases: &LeaseManager, requ
                 start_custom(app, backend, leases, request)?
             } else {
                 let query = request.get("command").and_then(Value::as_str).ok_or("A stored command is required.")?;
-                let workspace = find_workspace(&backend.store, request.get("workspace").and_then(Value::as_str).unwrap_or_default())?;
+                let workspace = workspace_for_request(&backend.store, request, query)?;
                 let scopes = vec![scope_of(&workspace)];
                 let session = leases.control(backend, &scopes, request.get("leaseId").and_then(Value::as_str),
                     || run_stored(app, backend, &workspace, query, request.get("worktree").and_then(Value::as_str)))?;
@@ -564,10 +660,14 @@ fn dispatch(app: &AppHandle, backend: &ipc::Backend, leases: &LeaseManager, requ
         }
         "run" => {
             let query = request.get("command").and_then(Value::as_str).ok_or("A stored command is required.")?;
-            let workspace = find_workspace(&backend.store, request.get("workspace").and_then(Value::as_str).unwrap_or_default())?;
+            let workspace = workspace_for_request(&backend.store, request, query)?;
             let scopes = vec![scope_of(&workspace)];
-            leases.control(backend, &scopes, request.get("leaseId").and_then(Value::as_str),
-                || run_stored(app, backend, &workspace, query, request.get("worktree").and_then(Value::as_str)))
+            let timeout_ms = request.get("timeoutMs").and_then(Value::as_u64).unwrap_or(120_000);
+            leases.control(backend, &scopes, request.get("leaseId").and_then(Value::as_str), || {
+                let session = run_stored(app, backend, &workspace, query, request.get("worktree").and_then(Value::as_str))?;
+                let id = session.get("id").and_then(Value::as_str).unwrap_or_default();
+                wait_for_session(&backend.store, &backend.pty, id, timeout_ms)
+            })
         }
         "stop" => {
             if let Some(session_id) = request.get("sessionId").and_then(Value::as_str) {
@@ -580,7 +680,7 @@ fn dispatch(app: &AppHandle, backend: &ipc::Backend, leases: &LeaseManager, requ
             let scopes = scopes_for(&backend.store, &ids);
             leases.control(backend, &scopes, request.get("leaseId").and_then(Value::as_str), || {
                 for id in &ids {
-                    ipc::pause_workspace(backend, id);
+                    ipc::stop_workspace(backend, id);
                 }
                 Ok(json!({ "stopped": true }))
             })?;
@@ -620,12 +720,13 @@ fn dispatch(app: &AppHandle, backend: &ipc::Backend, leases: &LeaseManager, requ
             Ok(json!({ "stopped": true }))
         }
         "acquire" => {
-            let ids = selected_workspace_ids(&backend.store, request)?;
-            let scope = if request.get("group").is_some() {
-                let id = group(&backend.store, request.get("group").and_then(Value::as_str).unwrap_or_default())?.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+            let scope = if let Some(query) = request.get("group").and_then(Value::as_str) {
+                let id = group(&backend.store, query)?.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
                 format!("group:{id}")
             } else {
-                scope_of(&find_workspace(&backend.store, &ids[0])?)
+                let ids = selected_workspace_ids(&backend.store, request)?;
+                let first = ids.first().ok_or("Select --workspace or --group.")?;
+                scope_of(&find_workspace(&backend.store, first)?)
             };
             let workspace_ids: Vec<String> = backend.store.array("workspaces").into_iter().filter(|workspace| scope_of(workspace) == scope).filter_map(|workspace| workspace.get("id").and_then(Value::as_str).map(str::to_string)).collect();
             let lease_ms = request.get("leaseMs").and_then(Value::as_u64).unwrap_or(0).clamp(1, MAX_LEASE_MS);

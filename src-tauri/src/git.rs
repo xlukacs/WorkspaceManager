@@ -1,5 +1,5 @@
-// Rust port of the read-only parts of src/main/services/git.ts: the workspace
-// git summary. Worktree operations are not ported yet.
+// Rust port of src/main/services/git.ts: the workspace git summary, worktree
+// listing and lifecycle, and worktree cleanup classification.
 use serde_json::{json, Value};
 use std::process::Command;
 
@@ -85,58 +85,6 @@ pub fn summary(root_path: &str) -> Option<Value> {
     let status = run_git(root_path, &["status", "--short", "--branch"]).ok()?;
     let commit = run_git(root_path, &["log", "-1", "--pretty=format:%s%n%ct"]).ok();
     Some(parse_git_status(&status, commit.as_deref()))
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn parses_worktree_list_and_marks_the_main_checkout() {
-        let output = "worktree /repo\nHEAD abc\nbranch refs/heads/main\n\nworktree /repo/.worktrees/feature\nHEAD def\nbranch refs/heads/feature\nlocked\n\nworktree /repo/bare\nbare\n";
-        let list = parse_worktree_list(output, "/repo");
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0]["path"], json!("/repo"));
-        assert_eq!(list[0]["isMain"], json!(true));
-        assert_eq!(list[0]["branch"], json!("main"));
-        assert_eq!(list[1]["isLocked"], json!(true));
-        assert_eq!(list[1]["isMain"], json!(false));
-    }
-
-    #[test]
-    fn classifies_worktrees_for_cleanup() {
-        let options = CleanupOptions { max_age_days: 7.0, now: 1_000_000, protect_paths: vec!["/repo".into()], include_dirty: false };
-        let base = json!({ "path": "/repo/wt", "isBare": false, "isMain": false, "isLocked": false, "isMissing": false, "isDirty": false, "lastActivityAt": 0 });
-        assert_eq!(classify_worktree(&base, &options), (true, "stale"));
-        assert_eq!(classify_worktree(&json!({ "path": "/repo/wt", "isMain": true }), &options), (false, "main"));
-        assert_eq!(classify_worktree(&json!({ "path": "/repo", "lastActivityAt": 0 }), &options), (false, "protected"));
-        assert_eq!(classify_worktree(&json!({ "path": "/repo/wt", "isDirty": true, "lastActivityAt": 0 }), &options), (false, "dirty"));
-        assert_eq!(classify_worktree(&json!({ "path": "/repo/wt", "lastActivityAt": 999_000 }), &options), (false, "too-new"));
-        assert_eq!(classify_worktree(&json!({ "path": "/repo/wt" }), &options), (false, "unknown-age"));
-        assert_eq!(classify_worktree(&json!({ "path": "/repo/wt", "isMissing": true }), &options), (true, "missing"));
-        let include_dirty = CleanupOptions { max_age_days: 7.0, now: 1_000_000, protect_paths: vec![], include_dirty: true };
-        assert_eq!(classify_worktree(&json!({ "path": "/repo/wt", "isDirty": true, "lastActivityAt": 0 }), &include_dirty), (true, "stale"));
-    }
-
-    #[test]
-    fn sanitizes_branch_names_for_directories() {
-        assert_eq!(sanitize_branch_directory_name("refs/heads/feature/login flow"), "feature-login-flow");
-        assert_eq!(sanitize_branch_directory_name("///"), "worktree");
-    }
-
-
-    use super::*;
-
-    #[test]
-    fn parses_branch_dirty_counts_and_last_commit() {
-        let summary = parse_git_status("## main...origin/main\n M src/a.ts\nA  src/b.ts\n?? notes.md\n", Some("Fix login\n1700000000"));
-        assert_eq!(summary["branch"], json!("main"));
-        assert_eq!(summary["isDirty"], json!(true));
-        assert_eq!(summary["stagedCount"], json!(1));
-        assert_eq!(summary["unstagedCount"], json!(1));
-        assert_eq!(summary["untrackedCount"], json!(1));
-        assert_eq!(summary["lastCommitSubject"], json!("Fix login"));
-        assert_eq!(summary["lastCommitTimestamp"], json!(1700000000));
-        assert!(summary["lastCommitRelative"].as_str().unwrap().ends_with("ago"));
-    }
 }
 
 // ---- worktrees ----
@@ -415,4 +363,56 @@ pub fn cleanup_worktrees(
 
     let _ = run_git(root, &["worktree", "prune", "--expire", "now"]);
     CleanupResult { removed_paths, skipped, errors }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_worktree_list_and_marks_the_main_checkout() {
+        let output = "worktree /repo\nHEAD abc\nbranch refs/heads/main\n\nworktree /repo/.worktrees/feature\nHEAD def\nbranch refs/heads/feature\nlocked\n\nworktree /repo/bare\nbare\n";
+        let list = parse_worktree_list(output, "/repo");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["path"], json!("/repo"));
+        assert_eq!(list[0]["isMain"], json!(true));
+        assert_eq!(list[0]["branch"], json!("main"));
+        assert_eq!(list[1]["isLocked"], json!(true));
+        assert_eq!(list[1]["isMain"], json!(false));
+    }
+
+    #[test]
+    fn classifies_worktrees_for_cleanup() {
+        let options = CleanupOptions { max_age_days: 7.0, now: 1_000_000, protect_paths: vec!["/repo".into()], include_dirty: false };
+        let base = json!({ "path": "/repo/wt", "isBare": false, "isMain": false, "isLocked": false, "isMissing": false, "isDirty": false, "lastActivityAt": 0 });
+        assert_eq!(classify_worktree(&base, &options), (true, "stale"));
+        assert_eq!(classify_worktree(&json!({ "path": "/repo/wt", "isMain": true }), &options), (false, "main"));
+        assert_eq!(classify_worktree(&json!({ "path": "/repo", "lastActivityAt": 0 }), &options), (false, "protected"));
+        assert_eq!(classify_worktree(&json!({ "path": "/repo/wt", "isDirty": true, "lastActivityAt": 0 }), &options), (false, "dirty"));
+        assert_eq!(classify_worktree(&json!({ "path": "/repo/wt", "lastActivityAt": 999_000 }), &options), (false, "too-new"));
+        assert_eq!(classify_worktree(&json!({ "path": "/repo/wt" }), &options), (false, "unknown-age"));
+        assert_eq!(classify_worktree(&json!({ "path": "/repo/wt", "isMissing": true }), &options), (true, "missing"));
+        let include_dirty = CleanupOptions { max_age_days: 7.0, now: 1_000_000, protect_paths: vec![], include_dirty: true };
+        assert_eq!(classify_worktree(&json!({ "path": "/repo/wt", "isDirty": true, "lastActivityAt": 0 }), &include_dirty), (true, "stale"));
+    }
+
+    #[test]
+    fn sanitizes_branch_names_for_directories() {
+        assert_eq!(sanitize_branch_directory_name("refs/heads/feature/login flow"), "feature-login-flow");
+        assert_eq!(sanitize_branch_directory_name("///"), "worktree");
+    }
+
+
+    #[test]
+    fn parses_branch_dirty_counts_and_last_commit() {
+        let summary = parse_git_status("## main...origin/main\n M src/a.ts\nA  src/b.ts\n?? notes.md\n", Some("Fix login\n1700000000"));
+        assert_eq!(summary["branch"], json!("main"));
+        assert_eq!(summary["isDirty"], json!(true));
+        assert_eq!(summary["stagedCount"], json!(1));
+        assert_eq!(summary["unstagedCount"], json!(1));
+        assert_eq!(summary["untrackedCount"], json!(1));
+        assert_eq!(summary["lastCommitSubject"], json!("Fix login"));
+        assert_eq!(summary["lastCommitTimestamp"], json!(1700000000));
+        assert!(summary["lastCommitRelative"].as_str().unwrap().ends_with("ago"));
+    }
 }

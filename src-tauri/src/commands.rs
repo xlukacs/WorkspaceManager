@@ -244,7 +244,7 @@ pub fn list_commands(workspace: &Value) -> Value {
     if workspace.is_null() {
         return json!({ "favorites": [], "groups": [] });
     }
-    let index = command_index(workspace, &field(workspace, "rootPath").to_string());
+    let index = command_index(workspace, field(workspace, "rootPath"));
     let chains = workspace.get("commandChains").and_then(Value::as_object).cloned().unwrap_or_default();
     let commands: Vec<Value> = index
         .commands
@@ -491,7 +491,7 @@ pub fn resolve_run_plan(workspace: &Value, command_id: &str, worktree: Option<&s
             return Err(format!("Project folder \"{}\" is missing in checkout: {checkout}", field(&project, "relativePath")));
         }
         let environment = project_python_environment(workspace, &project, &checkout, cfg!(windows))
-            .or_else(|| environments.get(&project_id.to_string()).cloned());
+            .or_else(|| environments.get(project_id).cloned());
         let execution = |shell_line: &str, python: Option<Value>| {
             json!({
                 "commandId": field(command, "id"),
@@ -609,6 +609,32 @@ mod tests {
         let commands = docker["groups"][0]["commands"].as_array().unwrap();
         assert!(commands.iter().all(|command| field(command, "kind") == "docker"));
         assert_eq!(commands[0]["shellLine"], commands[0]["script"]);
+    }
+
+    #[test]
+    fn run_plans_expand_prerequisites_in_order() {
+        let plan = resolve_run_plan(&workspace(), "w1::root::build", None).unwrap().expect("plan");
+        let ids: Vec<&str> = plan["steps"].as_array().unwrap().iter().map(|step| step["commandId"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["w1::root::test", "w1::root::build"]);
+        assert_eq!(plan["kind"], json!("chain"));
+        assert!(resolve_run_plan(&workspace(), "w1::root::missing", None).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_worktree_must_belong_to_the_workspace_and_exist() {
+        let root = std::env::temp_dir().join(format!("wsm-commands-{}", std::process::id()));
+        let worktree = root.join(".worktrees/feature");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let mut workspace = workspace();
+        workspace["rootPath"] = json!(root.to_string_lossy());
+        workspace["gitWorktrees"] = json!([
+            { "path": root.to_string_lossy(), "branch": "main", "isMain": true, "isBare": false },
+            { "path": worktree.to_string_lossy(), "branch": "feature", "isMain": false, "isBare": false }
+        ]);
+        let plan = resolve_run_plan(&workspace, "w1::root::dev", Some(worktree.to_str().unwrap())).unwrap().expect("plan");
+        assert_eq!(plan["steps"][0]["cwd"], json!(worktree.to_string_lossy()));
+        assert!(resolve_run_plan(&workspace, "w1::root::dev", Some("/unknown-worktree")).unwrap_err().contains("Unknown worktree"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
