@@ -305,6 +305,24 @@ fn candidates_from_paths(paths: &[String]) -> Vec<Value> {
     expanded
 }
 
+/// A branch name or checkout path from the UI resolves to a real checkout path.
+fn resolve_checkout(workspace: &Value, requested: &str) -> String {
+    let root = workspace.get("rootPath").and_then(Value::as_str).unwrap_or_default().to_string();
+    if requested.is_empty() {
+        return root;
+    }
+    workspace
+        .get("gitWorktrees")
+        .and_then(Value::as_array)
+        .and_then(|trees| trees.iter().find(|tree| {
+            tree.get("path").and_then(Value::as_str) == Some(requested) || tree.get("branch").and_then(Value::as_str) == Some(requested)
+        }))
+        .and_then(|tree| tree.get("path"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| requested.to_string())
+}
+
 fn open_path(target: &str) -> Result<Value, String> {
     let result = {
         #[cfg(target_os = "windows")]
@@ -488,13 +506,23 @@ pub(crate) fn run_command(app: &AppHandle, backend: &Backend, command_id: &str, 
         .ok_or_else(|| format!("Unknown command: {command_id}"))?;
     let plan = crate::commands::resolve_run_plan(&workspace, command_id, worktree)?
         .ok_or_else(|| format!("Unable to resolve command: {command_id}"))?;
+    let project_id = crate::commands::list_commands(&workspace)
+        .get("groups")
+        .and_then(Value::as_array)
+        .and_then(|groups| groups.iter().find_map(|group| {
+            group.get("commands").and_then(Value::as_array).and_then(|commands| commands.iter()
+                .find(|command| command.get("id").and_then(Value::as_str) == Some(command_id))
+                .and_then(|command| command.get("projectId"))
+                .cloned())
+        }))
+        .unwrap_or(Value::Null);
     let steps = plan.get("steps").and_then(Value::as_array).cloned().unwrap_or_default();
     let step = steps.first().cloned().unwrap_or(Value::Null);
     let created = now_ms() as u64;
     let session_id = new_id("session");
     let session = json!({
         "id": session_id,
-        "projectId": null,
+        "projectId": project_id,
         "workspaceId": workspace_id,
         "commandId": command_id,
         "title": plan.get("title").cloned().unwrap_or(Value::Null),
@@ -978,7 +1006,25 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
         "system.openExternal" => open_path(&arg_str(0)),
         "system.openInEditor" => open_editor(&arg_str(0), arg(1).as_str()),
         "system.openInTerminal" => open_terminal(&arg_str(0), store.get("settings").get("preferredExternalTerminal").and_then(Value::as_str).unwrap_or("auto")),
-        "system.openWorkspace" => open_path(&arg_str(1)),
+        "system.openWorkspace" => {
+            let workspace = store.array("workspaces").into_iter().find(|workspace| workspace.get("id").and_then(Value::as_str) == Some(arg_str(0).as_str()));
+            let settings = store.get_settings();
+            let requested = arg_str(1);
+            let path = workspace.as_ref().map(|workspace| resolve_checkout(workspace, &requested)).unwrap_or(requested);
+            let target = workspace
+                .as_ref()
+                .and_then(|workspace| workspace.get("openTarget"))
+                .and_then(Value::as_str)
+                .or_else(|| settings.get("defaultOpenTarget").and_then(Value::as_str))
+                .unwrap_or("cursor")
+                .to_string();
+            let terminal = settings.get("preferredExternalTerminal").and_then(Value::as_str).unwrap_or("auto");
+            match target.as_str() {
+                "terminal" => open_terminal(&path, terminal),
+                "folder" => open_path(&path),
+                editor => open_editor(&path, Some(editor)),
+            }
+        }
         // The renderer copies with the web clipboard; keep the channel callable.
         "system.copyText" => Ok(Value::Null),
 
