@@ -16,6 +16,7 @@ pub const APP_STORE_FILE: &str = "workspace-manager.json";
 pub const WINDOW_STATE_FILE: &str = "window-state.json";
 const LEGACY_PROFILE_DIRS: [&str; 2] = ["Workspace Manager", "WorkspaceManager"];
 const TERMINAL_PERSIST_WAIT_MS: u64 = 800;
+const METADATA_PERSIST_WAIT_MS: u64 = 200;
 const MAX_TERMINALS: usize = 18;
 
 /// `%APPDATA%\workspace-manager` on Windows, `~/Library/Application Support`
@@ -279,7 +280,8 @@ fn decode_state(raw: Value) -> Result<Value, String> {
         state["workspaces"] = json!(migrated);
         state["migrationNotes"] = json!(notes);
         state["ui"] = default_ui();
-        let terminals = state.get("terminals").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut terminals = state.get("terminals").and_then(Value::as_array).cloned().unwrap_or_default();
+    terminals.truncate(MAX_TERMINALS);
         state["terminals"] = json!(terminals.into_iter().map(|mut terminal| {
             if let Some(object) = terminal.as_object_mut() {
                 rename_key(object, "projectId", "workspaceId");
@@ -289,7 +291,8 @@ fn decode_state(raw: Value) -> Result<Value, String> {
     }
     let groups = state.get("groups").and_then(Value::as_array).cloned().unwrap_or_default();
     let workspaces = state.get("workspaces").and_then(Value::as_array).cloned().unwrap_or_default();
-    let terminals = state.get("terminals").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut terminals = state.get("terminals").and_then(Value::as_array).cloned().unwrap_or_default();
+    terminals.truncate(MAX_TERMINALS);
     // The Electron store always handed out workspaces sorted by order/name.
     let mut workspaces: Vec<Value> = workspaces.into_iter().map(normalize_workspace).collect();
     workspaces.sort_by(|left, right| {
@@ -588,12 +591,11 @@ impl Store {
         self.save_after(key);
     }
 
+    /// Persist soon: navigation, group and workspace edits are cheap to
+    /// repeat, so the click returns before the file is rewritten.
     fn save_after(&self, key: &str) {
-        if key == "terminals" {
-            self.save_soon();
-        } else {
-            self.save();
-        }
+        let delay = if key == "terminals" { TERMINAL_PERSIST_WAIT_MS } else { METADATA_PERSIST_WAIT_MS };
+        self.schedule_save(delay);
     }
 
     /// Atomic write: a temp file next to the store, then rename over it.
@@ -605,23 +607,37 @@ impl Store {
         }
     }
 
-    /// Debounced write for terminal scrollback, which changes on every chunk.
-    pub fn save_soon(&self) {
+    /// Debounced write: many rapid edits become one file write.
+    fn schedule_save(&self, delay_ms: u64) {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         if self.timer_running.swap(true, Ordering::SeqCst) {
             return;
         }
         let store = self.clone();
         thread::spawn(move || {
-            thread::sleep(Duration::from_millis(TERMINAL_PERSIST_WAIT_MS));
+            thread::sleep(Duration::from_millis(delay_ms));
             store.timer_running.store(false, Ordering::SeqCst);
             if store.generation.load(Ordering::SeqCst) == generation {
                 store.save();
             } else {
-                // More output arrived while sleeping; wait for a quiet period.
-                store.save_soon();
+                // More changes arrived while sleeping; wait for a quiet period.
+                store.schedule_save(delay_ms);
             }
         });
+    }
+
+    /// Append console output in place, without cloning the whole buffer.
+    pub fn append_output(&self, id: &str, chunk: &str) {
+        let updated_at = crate::ipc::now_ms() as u64;
+        let mut state = self.state.lock().unwrap();
+        let Some(entry) = state.get_mut("terminals").and_then(Value::as_array_mut).and_then(|entries| entries.iter_mut().find(|entry| entry.get("id").and_then(Value::as_str) == Some(id))) else {
+            return;
+        };
+        let previous = entry.get("buffer").and_then(Value::as_str).unwrap_or_default().to_string();
+        entry["buffer"] = json!(crate::buffer::append_terminal_buffer(previous, chunk));
+        entry["updatedAt"] = json!(updated_at);
+        drop(state);
+        self.schedule_save(TERMINAL_PERSIST_WAIT_MS);
     }
 
     /// Save any pending terminal buffer before quitting.
@@ -748,6 +764,7 @@ mod tests {
     fn writes_atomically_and_reads_back() {
         let (store, path) = temp_store(None);
         store.set("groups", json!([{ "id": "g1", "name": "Work", "order": 0 }]));
+        store.flush();
         let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["groups"][0]["name"], json!("Work"));
         assert_eq!(saved["version"], json!(STORE_VERSION));
@@ -784,6 +801,7 @@ mod tests {
         let (store, path) = temp_store(Some("{not json"));
         assert!(path.with_file_name("workspace-manager.corrupt.json").exists());
         store.set("groups", json!([]));
+        store.flush();
         let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["version"], json!(STORE_VERSION));
         let _ = fs::remove_dir_all(path.parent().unwrap());
@@ -820,6 +838,36 @@ mod tests {
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// Timings against a real store: WSM_BENCH_STORE=<copy of the app store> cargo test -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_switch_channels() {
+        let Ok(path) = std::env::var("WSM_BENCH_STORE") else { return };
+        let path = PathBuf::from(path);
+        let timing = |label: &str, mut action: Box<dyn FnMut()>| {
+            let start = std::time::Instant::now();
+            for _ in 0..10 {
+                action();
+            }
+            println!("{label}: {:.2} ms/op", start.elapsed().as_secs_f64() * 100.0);
+        };
+        let store = Store::load_from(path.clone()).unwrap();
+        let ui = store.get("ui");
+        let workspaces = store.array("workspaces");
+        timing("save", Box::new(|| store.save()));
+        timing("ui.set (normalize + save)", Box::new(|| store.set_ui_state(&ui)));
+        timing("ui.get (normalize)", Box::new(|| { store.get_ui_state(); }));
+        timing("commands.list", Box::new({
+            let workspace = workspaces[0].clone();
+            move || { crate::commands::list_commands(&workspace); }
+        }));
+        timing("commands.list (all)", Box::new(move || {
+            for workspace in &workspaces {
+                crate::commands::list_commands(workspace);
+            }
+        }));
+    }
+
     #[test]
     fn concurrent_writes_leave_a_valid_file() {
         let (store, path) = temp_store(None);
@@ -836,6 +884,7 @@ mod tests {
         for handle in handles {
             handle.join().unwrap();
         }
+        store.flush();
         let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert!(saved["groups"].is_array());
         assert_eq!(saved["version"], json!(STORE_VERSION));
@@ -847,6 +896,8 @@ mod tests {
         let (store, path) = temp_store(None);
         store.set("terminals", json!([{ "id": "t1", "buffer": "hello" }]));
         // Debounced: not necessarily on disk yet.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!path.exists() || fs::read_to_string(&path).unwrap().is_empty() || !fs::read_to_string(&path).unwrap().contains("hello"));
         store.flush();
         let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["terminals"][0]["buffer"], json!("hello"));

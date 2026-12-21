@@ -426,11 +426,7 @@ pub(crate) fn spawn_step(
             env_remove: &env_remove,
         },
         Arc::new(move |_id: &str, chunk: &str| {
-            let _ = output_store.update_entry("terminals", &output_id, |entry| {
-                let previous = entry.get("buffer").and_then(Value::as_str).unwrap_or_default().to_string();
-                entry["buffer"] = json!(crate::buffer::append_terminal_buffer(previous, chunk));
-                entry["updatedAt"] = json!(now_ms() as u64);
-            });
+            output_store.append_output(&output_id, chunk);
             let _ = output_app.emit(
                 "terminals:output",
                 TerminalOutput { session_id: output_id.clone(), chunk: chunk.to_string() },
