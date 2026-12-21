@@ -425,7 +425,7 @@ fn quote_argv(argv: &[String]) -> String {
     }
 }
 
-fn start_custom(app: &AppHandle, backend: &ipc::Backend, request: &Value) -> Result<Value, String> {
+fn start_custom(app: &AppHandle, backend: &ipc::Backend, leases: &LeaseManager, request: &Value) -> Result<Value, String> {
     let cwd = request.get("cwd").and_then(Value::as_str).ok_or("A workspace path is required.")?;
     let cwd = std::fs::canonicalize(cwd).map_err(|error| format!("cwd must be a directory: {error}"))?;
     let cwd_text = cwd.to_string_lossy().to_string();
@@ -446,35 +446,38 @@ fn start_custom(app: &AppHandle, backend: &ipc::Backend, request: &Value) -> Res
             let scanned = crate::scan::scan_workspace(&cwd_text, None);
             ipc::upsert_workspace(&backend.store, scanned)
         });
-    let workspace_id = workspace.get("id").and_then(Value::as_str).unwrap_or_default();
-    let shell_line = quote_argv(&argv);
-    let title = request.get("label").and_then(Value::as_str).unwrap_or(&shell_line).to_string();
-    let session_id = ipc::new_id("session");
-    let created = ipc::now_ms() as u64;
-    let session = json!({
-        "id": session_id,
-        "projectId": null,
-        "workspaceId": workspace_id,
-        "commandId": format!("{workspace_id}::custom::{session_id}"),
-        "title": title,
-        "pinned": false,
-        "workspacePaused": false,
-        "worktreePath": cwd_text,
-        "cwd": cwd_text,
-        "shellLine": shell_line,
-        "pythonEnvironment": null,
-        "status": "running",
-        "createdAt": created,
-        "updatedAt": created,
-        "exitCode": null,
-        "buffer": "",
-        "restorable": true
-    });
-    backend.store.push_entry("terminals", session.clone());
-    let step = json!({ "shellLine": session["shellLine"], "cwd": session["cwd"], "pythonEnvironment": Value::Null });
-    ipc::spawn_step(app, &backend.pty, &backend.store, &session_id, &step, None)?;
-    select_workspace(&backend.store, &workspace);
-    Ok(json!({ "sessionId": session_id }))
+    let workspace_id = workspace.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+    let scopes = vec![scope_of(&workspace)];
+    leases.control(backend, &scopes, request.get("leaseId").and_then(Value::as_str), || {
+        let shell_line = quote_argv(&argv);
+        let title = request.get("label").and_then(Value::as_str).unwrap_or(&shell_line).to_string();
+        let session_id = ipc::new_id("session");
+        let created = ipc::now_ms() as u64;
+        let session = json!({
+            "id": session_id,
+            "projectId": null,
+            "workspaceId": workspace_id,
+            "commandId": format!("{workspace_id}::custom::{session_id}"),
+            "title": title,
+            "pinned": false,
+            "workspacePaused": false,
+            "worktreePath": cwd_text,
+            "cwd": cwd_text,
+            "shellLine": shell_line,
+            "pythonEnvironment": null,
+            "status": "running",
+            "createdAt": created,
+            "updatedAt": created,
+            "exitCode": null,
+            "buffer": "",
+            "restorable": true
+        });
+        backend.store.push_entry("terminals", session.clone());
+        let step = json!({ "shellLine": session["shellLine"], "cwd": session["cwd"], "pythonEnvironment": Value::Null });
+        ipc::spawn_step(app, &backend.pty, &backend.store, &session_id, &step, None)?;
+        select_workspace(&backend.store, &workspace);
+        Ok(json!({ "sessionId": session_id }))
+    })
 }
 
 fn dispatch(app: &AppHandle, backend: &ipc::Backend, leases: &LeaseManager, request: &Value) -> Result<Value, String> {
@@ -546,7 +549,7 @@ fn dispatch(app: &AppHandle, backend: &ipc::Backend, leases: &LeaseManager, requ
         }
         "start" => {
             let result = if request.get("cwd").and_then(Value::as_str).is_some() {
-                start_custom(app, backend, request)?
+                start_custom(app, backend, leases, request)?
             } else {
                 let query = request.get("command").and_then(Value::as_str).ok_or("A stored command is required.")?;
                 let workspace = find_workspace(&backend.store, request.get("workspace").and_then(Value::as_str).unwrap_or_default())?;
@@ -603,11 +606,16 @@ fn dispatch(app: &AppHandle, backend: &ipc::Backend, leases: &LeaseManager, requ
             Ok(json!(sessions))
         }
         "kill-all" => {
-            for session in backend.store.array("terminals") {
-                if let Some(id) = session.get("id").and_then(Value::as_str) {
-                    let _ = backend.pty.kill(id);
+            let mut scopes: Vec<String> = backend.store.array("workspaces").iter().map(scope_of).collect();
+            scopes.extend(backend.store.array("groups").iter().filter_map(|group| group.get("id").and_then(Value::as_str).map(|id| format!("group:{id}"))));
+            leases.control(backend, &scopes, request.get("leaseId").and_then(Value::as_str), || {
+                for session in backend.store.array("terminals") {
+                    if let Some(id) = session.get("id").and_then(Value::as_str) {
+                        let _ = backend.pty.kill(id);
+                    }
                 }
-            }
+                Ok(json!({ "stopped": true }))
+            })?;
             changed(None);
             Ok(json!({ "stopped": true }))
         }

@@ -136,6 +136,7 @@ fn segment_matches(pattern: &str, value: &str) -> bool {
     table[pattern.len()][value.len()]
 }
 
+#[cfg(test)]
 fn glob_matches(pattern: &str, path: &str) -> bool {
     fn walk(pattern: &[&str], path: &[&str]) -> bool {
         match pattern.first() {
@@ -290,6 +291,61 @@ fn walk_directories(root: &str, excluded: &[String]) -> Vec<String> {
     found
 }
 
+fn child_directories(path: &str, excluded: &[String]) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(path) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
+        .filter(|entry| !should_ignore(&entry.file_name().to_string_lossy()))
+        .map(|entry| entry.path().to_string_lossy().to_string())
+        .filter(|child| {
+            let key = normalize_for_compare(child);
+            !excluded.iter().any(|entry| key == *entry || key.starts_with(&format!("{entry}/")))
+        })
+        .collect()
+}
+
+fn walk_pattern(current: &str, segments: &[&str], depth: usize, found: &mut std::collections::HashSet<String>, excluded: &[String]) {
+    if depth > 16 {
+        return;
+    }
+    let Some((head, rest)) = segments.split_first() else {
+        found.insert(current.to_string());
+        return;
+    };
+    if *head == "**" {
+        walk_pattern(current, rest, depth + 1, found, excluded);
+        for child in child_directories(current, excluded) {
+            walk_pattern(&child, segments, depth + 1, found, excluded);
+        }
+        return;
+    }
+    if head.contains('*') || head.contains('?') {
+        for child in child_directories(current, excluded) {
+            if segment_matches(head, &basename(&child)) {
+                walk_pattern(&child, rest, depth + 1, found, excluded);
+            }
+        }
+        return;
+    }
+    let next = join(current, &[head]);
+    if Path::new(&next).is_dir() {
+        walk_pattern(&next, rest, depth + 1, found, excluded);
+    }
+}
+
+/// Package directories declared by workspace patterns, with no depth limit
+/// (the ordinary scan stops at MAX_DEPTH, the glob did not).
+fn declared_dirs(root: &str, patterns: &[String], excluded: &[String]) -> std::collections::HashSet<String> {
+    let mut found = std::collections::HashSet::new();
+    for pattern in patterns {
+        let segments: Vec<&str> = pattern.split('/').filter(|segment| !segment.is_empty()).collect();
+        walk_pattern(root, &segments, 0, &mut found, excluded);
+    }
+    found.retain(|path| exists(&join(path, &["package.json"])));
+    found
+}
+
 fn project(path: &str, root: &str, is_root: bool, is_declared: bool, patterns_empty: bool) -> Option<Value> {
     let manifest = read_json(Path::new(&join(path, &["package.json"])));
     let files: Vec<String> = fs::read_dir(path).ok().map(|entries| entries.flatten().filter(|entry| entry.file_type().map(|kind| kind.is_file()).unwrap_or(false)).map(|entry| entry.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
@@ -349,14 +405,15 @@ pub fn discover_projects(root_path: &str) -> Vec<Value> {
         .chain(std::iter::once(normalize_for_compare(&crate::git::default_worktrees_root(&root))))
         .collect();
     let directories = walk_directories(&root, &excluded);
-    let declared: std::collections::HashSet<String> = directories
-        .iter()
-        .filter(|path| patterns.iter().any(|pattern| glob_matches(pattern, &relative_path(&root, path))))
-        .filter(|path| exists(&join(path, &["package.json"])))
-        .cloned()
-        .collect();
+    let declared = declared_dirs(&root, &patterns, &excluded);
     let patterns_empty = patterns.is_empty();
-    let mut projects: Vec<Value> = directories
+    let mut all_directories = directories.clone();
+    for path in &declared {
+        if !all_directories.contains(path) {
+            all_directories.push(path.clone());
+        }
+    }
+    let mut projects: Vec<Value> = all_directories
         .iter()
         .filter_map(|path| project(path, &root, false, declared.contains(path), patterns_empty))
         .collect();
@@ -461,6 +518,20 @@ mod tests {
         assert_eq!(scanned["projects"][0]["source"], json!("root"));
         assert_eq!(scanned["projects"][0]["relativePath"], json!(""));
         assert_eq!(scanned["projects"][1]["source"], json!("declared"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finds_declared_packages_below_the_scan_depth() {
+        let root = temp_root("deep-monorepo");
+        let deep = root.join("packages/a/b/c/d/e/web");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(root.join("package.json"), r#"{"name":"demo","workspaces":["packages/**"]}"#).unwrap();
+        fs::write(deep.join("package.json"), r#"{"name":"deep-web"}"#).unwrap();
+        let scanned = scan_workspace(root.to_str().unwrap(), None);
+        let project = scanned["projects"].as_array().unwrap().iter().find(|project| project["name"] == json!("deep-web")).expect("deep package");
+        assert_eq!(project["source"], json!("declared"));
+        assert_eq!(project["relativePath"], json!("packages/a/b/c/d/e/web"));
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -60,15 +60,11 @@ pnpm build:linux         # desktop .deb + CLI .deb
 - **Windows** - ConPTY and process-tree kill are compile-checked in CI and use
   `taskkill /T /F`, but have not been exercised on a Windows machine; the NSIS
   installer has no signed `wsm` wrapper yet.
-- **Lease control** - stored command runs and stop/pause/resume are guarded by
-  the lease queue; a custom `wsm start --cwd ...` resolves its workspace after
-  the guard, so it is not pinned yet, and `kill-all` is not lease-guarded.
 - **Terminal manager** - chain step bookkeeping is not persisted per step
   (only the final exit), and restored interactive sessions use a simple shell
   invocation rather than replaying the last run plan.
-- **Workspace scan** - declared packages deeper than the four-level scan are
-  not discovered (the TypeScript glob had no depth limit), and scan is not
-  concurrency-limited.
+- **Workspace scan** - discovery is not concurrency-limited like the
+  TypeScript version, so very wide repositories scan more slowly.
 - **Webviews** - WebGL/xterm fidelity was only exercised on WebKitGTK.
 - **Signing, notarization and auto-update** are not implemented.
 
@@ -77,4 +73,5 @@ full v11 store migration (group membership, migration notes, package projects,
 pinned ports), project discovery parity (declared workspace globs, monorepo
 packages, Compose services, Python environments, worktree exclusion), worktree
 cleanup forgetting removed consoles/workspaces, lease FIFO position, the
-ten-minute renewal cap, and chain validation before saving.
+ten-minute renewal cap, chain validation before saving, lease guarding for
+custom starts and kill-all, and declared packages below the scan depth.
