@@ -15,7 +15,7 @@ RUN apt-get update \
   && corepack prepare pnpm@10.27.0 --activate \
   && chmod -R a+rwX /opt/corepack
 
-COPY out/cli/index.js /app/index.js
+COPY out/cli/ /app/
 COPY package.json /app/package.json
 
 ENV MCP_HOST=0.0.0.0

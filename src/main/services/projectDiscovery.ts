@@ -22,6 +22,8 @@ const DOCKER_MARKERS = ['Dockerfile', 'compose.yaml', 'compose.yml', 'docker-com
 export interface ProjectDiscoveryOptions {
   gitWorktreesRoot?: string | null
   gitWorktrees?: GitWorktree[]
+  /** Package directories already found by the caller, so discovery does not glob for them again. */
+  declaredPackages?: string[]
 }
 
 async function mapLimited<T, R>(items: T[], map: (item: T) => Promise<R>): Promise<R[]> {
@@ -55,27 +57,36 @@ export async function discoverProjects(rootPath: string, options: ProjectDiscove
     ...worktrees.filter((worktree) => normalizeComparePath(worktree.path) !== normalizeComparePath(root)).map((worktree) => worktree.path)
   ].filter((path): path is string => Boolean(path)).map((path) => resolve(path))
   const excludedKeys = excludedPaths.map(normalizeComparePath)
+  const excludedCache = new Map<string, boolean>()
   const excluded = (path: string) => {
     const key = normalizeComparePath(path)
-    return excludedKeys.some((entry) => key === entry || key.startsWith(`${entry}/`))
+    const cached = excludedCache.get(key)
+    if (cached !== undefined) return cached
+    const result = excludedKeys.some((entry) => key === entry || key.startsWith(`${entry}/`))
+    excludedCache.set(key, result)
+    return result
   }
 
   const rootManifest = await readJson<Record<string, unknown>>(join(root, 'package.json'))
   const patterns = await getWorkspacePatterns(root, rootManifest)
   const manifestPatterns = patterns.map((pattern) => `${pattern.replaceAll('\\', '/').replace(/\/$/, '')}/package.json`)
-  const declaredManifests = manifestPatterns.length === 0 ? [] : await fg(manifestPatterns, {
-    cwd: root,
-    absolute: true,
-    onlyFiles: true,
-    unique: true,
-    followSymbolicLinks: false,
-    concurrency: CONCURRENCY,
-    ignore: [
-      ...IGNORED_DIRECTORIES.map((name) => `**/${name}/**`),
-      ...excludedPaths.filter((path) => isInside(root, path)).map((path) => `${fg.escapePath(relativePath(root, path))}/**`)
-    ]
-  })
-  const declared = new Set(declaredManifests.map(dirname).filter((path) => isInside(root, path) && !excluded(path)))
+  const declaredManifests = options.declaredPackages
+    ? options.declaredPackages.map((path) => join(path, 'package.json'))
+    : manifestPatterns.length === 0 ? [] : await fg(manifestPatterns, {
+      cwd: root,
+      absolute: true,
+      onlyFiles: true,
+      unique: true,
+      followSymbolicLinks: false,
+      concurrency: CONCURRENCY,
+      ignore: [
+        ...IGNORED_DIRECTORIES.map((name) => `**/${name}/**`),
+        ...excludedPaths.filter((path) => isInside(root, path)).map((path) => `${fg.escapePath(relativePath(root, path))}/**`)
+      ]
+    })
+  const declared = new Set(declaredManifests.map(dirname).filter((path) =>
+    isInside(root, path) && !excluded(path) && !relative(root, path).split(/[\\/]/).some((segment) => ignoredNames.has(segment))
+  ))
 
   // Breadth-first batches bound directory reads, including in wide repositories.
   const directories = new Map<string, Set<string>>()
@@ -91,22 +102,49 @@ export async function discoverProjects(rootPath: string, options: ProjectDiscove
     pending = children.flat()
   }
   // Declared packages retain the existing glob behavior, including paths deeper than the scan limit.
+  // The list can come from a stored workspace record, so a package may have been deleted since.
   await mapLimited([...declared].filter((path) => !directories.has(path)), async (path) => {
-    const entries = await readdir(path, { withFileTypes: true })
-    directories.set(path, new Set(entries.filter((entry) => entry.isFile()).map((entry) => entry.name)))
+    try {
+      const entries = await readdir(path, { withFileTypes: true })
+      directories.set(path, new Set(entries.filter((entry) => entry.isFile()).map((entry) => entry.name)))
+    } catch {
+      // Package folder is gone; skip it like the glob would have.
+    }
   })
 
-  const managers = new Map<string, Promise<PackageManager>>()
-  function packageManager(path: string): Promise<PackageManager> {
-    const cached = managers.get(path)
+  const manifests = new Map<string, Promise<Record<string, unknown> | null>>()
+  function readManifest(path: string) {
+    const cached = manifests.get(path)
+    if (cached) return cached
+    const result = readJson<Record<string, unknown>>(join(path, 'package.json'))
+    manifests.set(path, result)
+    return result
+  }
+
+  const lockfileManagers = new Map<string, Promise<PackageManager | null>>()
+  function lockfileManager(path: string) {
+    const cached = lockfileManagers.get(path)
     if (cached) return cached
     const result = (async () => {
-      const manifest = await readJson<Record<string, unknown>>(join(path, 'package.json'))
-      const field = detectPackageManagerFromField(typeof manifest?.packageManager === 'string' ? manifest.packageManager : undefined)
-      if (field !== 'unknown') return field
       for (const [lockfile, manager] of [['pnpm-lock.yaml', 'pnpm'], ['yarn.lock', 'yarn'], ['package-lock.json', 'npm'], ['npm-shrinkwrap.json', 'npm']] as const) {
         if (await exists(join(path, lockfile))) return manager
       }
+      return null
+    })()
+    lockfileManagers.set(path, result)
+    return result
+  }
+
+  const managers = new Map<string, Promise<PackageManager>>()
+  function packageManager(path: string, manifest?: Record<string, unknown> | null): Promise<PackageManager> {
+    const cached = managers.get(path)
+    if (cached) return cached
+    const result = (async () => {
+      const own = manifest ?? await readManifest(path)
+      const field = detectPackageManagerFromField(typeof own?.packageManager === 'string' ? own.packageManager : undefined)
+      if (field !== 'unknown') return field
+      const fromLockfile = await lockfileManager(path)
+      if (fromLockfile) return fromLockfile
       return path === root ? 'npm' : packageManager(dirname(path))
     })()
     managers.set(path, result)
@@ -120,7 +158,7 @@ export async function discoverProjects(rootPath: string, options: ProjectDiscove
     const pythonMarker = (isRoot ? ROOT_PYTHON_MARKERS : PYTHON_MARKERS).some((file) => files.has(file))
     const docker = DOCKER_MARKERS.some((file) => files.has(file))
     if (!isRoot && !node && !pythonMarker && !docker) return null
-    const manifest = node ? await readJson<Record<string, unknown>>(join(path, 'package.json')) : null
+    const manifest = node ? await readManifest(path) : null
     const [dockerConfig, environment, pyproject] = await Promise.all([
       docker ? detectDockerConfig(path) : null,
       pythonMarker || isRoot ? detectPythonEnvironment(path) : null,
@@ -136,7 +174,7 @@ export async function discoverProjects(rootPath: string, options: ProjectDiscove
       relativePath: relativePath(root, path),
       capabilities: [...(node ? ['node' as const] : []), ...(python ? ['python' as const] : []), ...(docker ? ['docker' as const] : [])],
       source: isRoot ? 'root' : isDeclared ? 'declared' : 'scanned',
-      packageManager: node ? await packageManager(path) : null,
+      packageManager: node ? await packageManager(path, manifest) : null,
       scripts,
       docker: dockerConfig,
       python: python ? {

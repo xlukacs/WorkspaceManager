@@ -143,31 +143,37 @@ export async function buildWorkspaceRecord(
 ) {
   const manifestPath = join(rootPath, 'package.json')
   const pyprojectPath = join(rootPath, 'pyproject.toml')
-  const manifest = await readJson<{
-    name?: string
-    scripts?: Record<string, string>
-    packageManager?: string
-  }>(manifestPath)
-  const [rawPyproject, pythonEnvironment] = await Promise.all([
+  // Git inspection shells out; overlap it with the filesystem work below.
+  const gitWork = Promise.all([getGitSummary(rootPath), listGitWorktrees(rootPath)])
+  const [manifest, rawPyproject, pythonEnvironment, docker] = await Promise.all([
+    readJson<{
+      name?: string
+      scripts?: Record<string, string>
+      packageManager?: string
+    }>(manifestPath),
     readText(pyprojectPath),
-    detectPythonEnvironment(rootPath)
+    detectPythonEnvironment(rootPath),
+    detectDockerConfig(rootPath)
   ])
 
   const patterns = await getWorkspacePatterns(rootPath, manifest as Record<string, unknown> | null)
-  const workspacePackages = await detectDeclaredProjects(rootPath, patterns)
-  const docker = await detectDockerConfig(rootPath)
+  const [workspacePackages, [gitSummary, gitWorktrees]] = await Promise.all([
+    detectDeclaredProjects(rootPath, patterns),
+    gitWork
+  ])
 
   let packageManager = detectPackageManagerFromField(manifest?.packageManager)
   if (packageManager === 'unknown') {
-    if (await exists(join(rootPath, 'pnpm-lock.yaml'))) packageManager = 'pnpm'
-    else if (await exists(join(rootPath, 'yarn.lock'))) packageManager = 'yarn'
-    else if (await exists(join(rootPath, 'package-lock.json')) || manifest) packageManager = 'npm'
+    const [pnpmLock, yarnLock, npmLock] = await Promise.all([
+      exists(join(rootPath, 'pnpm-lock.yaml')),
+      exists(join(rootPath, 'yarn.lock')),
+      exists(join(rootPath, 'package-lock.json'))
+    ])
+    if (pnpmLock) packageManager = 'pnpm'
+    else if (yarnLock) packageManager = 'yarn'
+    else if (npmLock || manifest) packageManager = 'npm'
   }
 
-  const [gitSummary, gitWorktrees] = await Promise.all([
-    getGitSummary(rootPath),
-    listGitWorktrees(rootPath)
-  ])
   const pythonName = detectPythonNameFromPyproject(rawPyproject)
 
   const detectedName = manifest?.name ?? pythonName ?? basename(rootPath)

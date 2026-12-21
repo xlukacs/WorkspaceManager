@@ -4,6 +4,11 @@ directories:
   buildResources: build
   output: release/${version}
 npmRebuild: false
+# Ship only the English Electron locale; the rest are unused megabytes.
+electronLanguages:
+  - en-US
+# Smaller installer artifact.
+compression: maximum
 # Zip-based Windows codesign/rcedit tools. Pair with patches/app-builder-lib@26.8.1.patch
 # so Windows rcedit does not unpack winCodeSign-2.6.0.7z (Darwin dylibs as NTFS symlinks).
 toolsets:
@@ -11,6 +16,8 @@ toolsets:
 files:
   - out/**/*
   - package.json
+  # node-pty ships debug symbols for every platform; they are never loaded.
+  - "!node_modules/**/*.pdb"
 asarUnpack:
   - node_modules/node-pty/**/*
 win:

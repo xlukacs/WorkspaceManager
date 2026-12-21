@@ -1,21 +1,14 @@
 import { callRunningApp } from './appClient'
 import { resolve } from 'node:path'
 import type { AppCliRequest, WorkspaceLease } from '@shared/appCli'
-import { acquireLeaseFromCli } from './leaseClient'
 import { CLI_HELP, flagBoolean, flagString, parseCliArgs, rewriteLeaseAlias } from '@agent/parseCli'
-import {
-  findWorkspace,
-  getWorkspaceDetails,
-  listWorkspaceCommandsIn,
-  listWorkspaces,
-  loadCatalog,
-  resolveRunnable,
-  type AgentCatalog,
-  type WorkspaceSummary
-} from '@agent/catalog'
-import { DEFAULT_RUN_TIMEOUT_MS, executeRunPlan } from '@agent/runCommand'
-import { startMcpServer } from '@agent/mcp'
-import { resolveMcpHttpBind, startMcpHttpServer } from '@agent/mcpHttp'
+import type { AgentCatalog, WorkspaceSummary } from '@agent/catalog'
+
+// Command modules load on demand: `--help`, lease, and app-handoff commands
+// should not pay to parse the catalog, runner or MCP server code.
+const catalogModule = () => import('@agent/catalog')
+const leaseModule = () => import('@agent/leaseClient')
+const runModule = () => import('@agent/runCommand')
 
 export interface CliIo {
   stdout: (text: string) => void
@@ -51,14 +44,15 @@ function formatWorkspaceRows(workspaces: WorkspaceSummary[]) {
   return `${line(headers)}${rows.map((row) => line(row)).join('')}`
 }
 
-function parseTimeout(value: string | undefined) {
-  if (value === undefined) return DEFAULT_RUN_TIMEOUT_MS
+async function parseTimeout(value: string | undefined) {
+  if (value === undefined) return (await runModule()).DEFAULT_RUN_TIMEOUT_MS
   const parsed = Number(value)
   if (!Number.isSafeInteger(parsed) || parsed < 0) throw new Error('Timeout must be a non-negative integer (milliseconds).')
   return parsed
 }
 
-function loadCatalogFromFlags(flags: Record<string, string | boolean>) {
+async function loadCatalogFromFlags(flags: Record<string, string | boolean>) {
+  const { loadCatalog } = await catalogModule()
   return loadCatalog({ storePath: flagString(flags, 'store') })
 }
 
@@ -82,6 +76,7 @@ function resolveRunInput(parsed: ReturnType<typeof parseCliArgs>) {
 }
 
 async function runCommandAction(catalog: AgentCatalog, parsed: ReturnType<typeof parseCliArgs>, io: CliIo) {
+  const { resolveRunnable } = await catalogModule()
   const input = resolveRunInput(parsed)
   const { workspace, command, plan } = resolveRunnable(catalog, {
     project: input.project,
@@ -91,16 +86,17 @@ async function runCommandAction(catalog: AgentCatalog, parsed: ReturnType<typeof
   const json = flagBoolean(parsed.flags, 'json')
   const dryRun = flagBoolean(parsed.flags, 'dry-run')
   const options = { storePath: flagString(parsed.flags, 'store') }
-  const timeoutMs = parseTimeout(flagString(parsed.flags, 'timeout'))
+  const timeoutMs = await parseTimeout(flagString(parsed.flags, 'timeout'))
   const suppliedLease = flagString(parsed.flags, 'lease') ?? process.env.WORKSPACE_MANAGER_LEASE
   let reservation: WorkspaceLease | undefined
   if (!dryRun && flagBoolean(parsed.flags, 'wait')) {
     if (suppliedLease) throw new Error('Choose --wait or an existing --lease, not both.')
+    const { acquireLeaseFromCli } = await leaseModule()
     reservation = await acquireLeaseFromCli({ ...parsed, positionals: [], flags: { ...parsed.flags, workspace: workspace.id } }, io)
   }
-  let result: Awaited<ReturnType<typeof executeRunPlan>>
+  let result: Awaited<ReturnType<typeof import('@agent/runCommand').executeRunPlan>>
   try {
-    result = dryRun ? await executeRunPlan(plan, {
+    result = dryRun ? await (await runModule()).executeRunPlan(plan, {
       preferredShell: catalog.preferredShell,
       nodeCaCertificate: catalog.nodeCaCertificate,
       timeoutMs,
@@ -109,7 +105,7 @@ async function runCommandAction(catalog: AgentCatalog, parsed: ReturnType<typeof
       action: 'run', workspace: workspace.id, command: command.id,
       worktree: flagString(parsed.flags, 'worktree'), leaseId: reservation?.leaseId ?? suppliedLease,
       timeoutMs
-    }, { ...options, timeoutMs: 0 }) as Awaited<ReturnType<typeof executeRunPlan>>
+    }, { ...options, timeoutMs: 0 }) as Awaited<ReturnType<typeof import('@agent/runCommand').executeRunPlan>>
   } finally {
     if (reservation) await callRunningApp({ action: 'release', leaseId: reservation.leaseId }, options)
   }
@@ -149,6 +145,7 @@ export async function runCli(argv: string[], io: CliIo = defaultIo): Promise<num
         || Boolean(flagString(parsed.flags, 'port'))
         || process.env.MCP_HTTP === '1'
       if (http) {
+        const { resolveMcpHttpBind, startMcpHttpServer } = await import('@agent/mcpHttp')
         const bind = resolveMcpHttpBind({ flags: parsed.flags })
         if (!bind.token) {
           io.stderr('Warning: no --token set; any process that can reach this server can call run_command.\n')
@@ -168,11 +165,12 @@ export async function runCli(argv: string[], io: CliIo = defaultIo): Promise<num
         await server.closed
         return 0
       }
-      await startMcpServer({ storePath })
+      await (await import('@agent/mcp')).startMcpServer({ storePath })
       return 0
     }
 
     if (parsed.command === 'acquire') {
+      const { acquireLeaseFromCli } = await leaseModule()
       const lease = await acquireLeaseFromCli(parsed, io)
       if (flagBoolean(parsed.flags, 'json')) printJson(io, lease)
       else io.stdout(`${lease.leaseId}\n`)
@@ -220,6 +218,7 @@ export async function runCli(argv: string[], io: CliIo = defaultIo): Promise<num
       if (parsed.command === 'start' && flagBoolean(parsed.flags, 'wait')) {
         if (request.leaseId) throw new Error('Choose --wait or an existing --lease, not both.')
         if (request.cwd && !request.group) throw new Error('start --cwd --wait requires --group. Register the workspace first.')
+        const { acquireLeaseFromCli } = await leaseModule()
         reservation = await acquireLeaseFromCli({ ...parsed, positionals: [], flags: {
           ...parsed.flags, ...(request.workspace ? { workspace: request.workspace } : {})
         } }, io)
@@ -244,7 +243,8 @@ export async function runCli(argv: string[], io: CliIo = defaultIo): Promise<num
     }
     if (parsed.command === 'worktrees') {
       if (!parsed.positionals[0]) throw new Error('Usage: wsm worktrees <workspace> [--json]')
-      const catalog = loadCatalogFromFlags(parsed.flags)
+      const { findWorkspace, getWorkspaceDetails } = await catalogModule()
+      const catalog = await loadCatalogFromFlags(parsed.flags)
       const worktrees = getWorkspaceDetails(catalog, findWorkspace(catalog, parsed.positionals[0])).worktrees
       if (flagBoolean(parsed.flags, 'json')) printJson(io, worktrees)
       else for (const tree of worktrees) io.stdout(`${tree.branch ?? '(detached)'}  ${tree.path}${tree.isMissing ? '  missing' : ''}\n`)
@@ -252,13 +252,14 @@ export async function runCli(argv: string[], io: CliIo = defaultIo): Promise<num
     }
 
     if (parsed.command === 'store-path') {
-      const catalog = loadCatalogFromFlags(parsed.flags)
+      const catalog = await loadCatalogFromFlags(parsed.flags)
       io.stdout(`${catalog.storePath}\n`)
       return 0
     }
 
     if (parsed.command === 'list') {
-      const catalog = loadCatalogFromFlags(parsed.flags)
+      const { listWorkspaces } = await catalogModule()
+      const catalog = await loadCatalogFromFlags(parsed.flags)
       const workspaces = listWorkspaces(catalog, flagString(parsed.flags, 'collection'))
       if (flagBoolean(parsed.flags, 'json')) printJson(io, workspaces)
       else io.stdout(formatWorkspaceRows(workspaces))
@@ -268,7 +269,8 @@ export async function runCli(argv: string[], io: CliIo = defaultIo): Promise<num
     if (parsed.command === 'show') {
       const query = parsed.positionals[0] ?? flagString(parsed.flags, 'project')
       if (!query) throw new Error('Usage: workspace-manager show <workspace>')
-      const catalog = loadCatalogFromFlags(parsed.flags)
+      const { findWorkspace, getWorkspaceDetails } = await catalogModule()
+      const catalog = await loadCatalogFromFlags(parsed.flags)
       const details = getWorkspaceDetails(catalog, findWorkspace(catalog, query))
       if (flagBoolean(parsed.flags, 'json')) printJson(io, details)
       else {
@@ -295,7 +297,8 @@ export async function runCli(argv: string[], io: CliIo = defaultIo): Promise<num
     if (parsed.command === 'commands') {
       const query = parsed.positionals[0] ?? flagString(parsed.flags, 'project')
       if (!query) throw new Error('Usage: workspace-manager commands <workspace>')
-      const catalog = loadCatalogFromFlags(parsed.flags)
+      const { findWorkspace, listWorkspaceCommandsIn } = await catalogModule()
+      const catalog = await loadCatalogFromFlags(parsed.flags)
       const workspace = findWorkspace(catalog, query)
       const commands = listWorkspaceCommandsIn(workspace, flagString(parsed.flags, 'worktree'))
       if (flagBoolean(parsed.flags, 'json')) printJson(io, commands)
@@ -311,7 +314,7 @@ export async function runCli(argv: string[], io: CliIo = defaultIo): Promise<num
 
     if (parsed.command === 'run') {
       resolveRunInput(parsed)
-      const catalog = loadCatalogFromFlags(parsed.flags)
+      const catalog = await loadCatalogFromFlags(parsed.flags)
       return await runCommandAction(catalog, parsed, io)
     }
 

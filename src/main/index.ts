@@ -8,7 +8,7 @@ import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { AppStore } from '@main/store'
 import { registerIpc } from '@main/ipc'
 import { createDebounced } from '@shared/debounce'
-import appIcon from '../../build/icon.png?asset'
+import appIcon from '../assets/icon.png?asset'
 
 if (process.env.WORKSPACE_MANAGER_USER_DATA) app.setPath('userData', process.env.WORKSPACE_MANAGER_USER_DATA)
 else app.setPath('userData', migrateLegacyAppUserData(app.getPath('appData'), { existsSync, mkdirSync, copyFileSync }))
