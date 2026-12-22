@@ -38,7 +38,7 @@ Documentation=https://github.com/xlukacs/WorkspaceManager
 After=network.target
 
 [Service]
-ExecStart=/usr/bin/workspace-manager mcp --http --host 127.0.0.1 --port 3847
+ExecStart=/usr/bin/wsm mcp --http --host 127.0.0.1 --port 3847
 Restart=on-failure
 RestartSec=2
 
@@ -59,7 +59,7 @@ set -e
 if command -v systemctl >/dev/null 2>&1; then
   systemctl --user daemon-reload >/dev/null 2>&1 || true
 fi
-echo "${CLI_DEB_PACKAGE} installed. Binaries: workspace-manager, wsm"
+echo "${CLI_DEB_PACKAGE} installed. Binary: wsm"
 echo "Local MCP HTTP: systemctl --user enable --now workspace-manager-mcp"
 echo "Then point agents at http://127.0.0.1:3847/mcp"
 `
@@ -102,12 +102,12 @@ export function debianReadme() {
 =====================
 
 Commands:
-  workspace-manager list
-  workspace-manager show <workspace>
-  workspace-manager commands <workspace>
-  workspace-manager run <workspace> <command>
-  workspace-manager mcp
-  workspace-manager mcp --http
+  wsm list
+  wsm show <workspace>
+  wsm commands <workspace>
+  wsm run <workspace> <command>
+  wsm mcp
+  wsm mcp --http
 
 After install, start a local HTTP MCP server (uses your user store):
 
@@ -149,7 +149,8 @@ export function writeDebianTree({ root, version, cliJsPath, packageJsonPath }) {
     type: 'module'
   }, null, 2) + '\n')
 
-  writeExecutable(join(tree.bin, 'workspace-manager'), launcherScript())
+  // The desktop package ships /usr/bin/workspace-manager (the GUI), so the
+  // CLI package only adds the wsm alias.
   writeExecutable(join(tree.bin, 'wsm'), launcherScript())
   writeFileSync(join(tree.systemd, 'workspace-manager-mcp.service'), systemdUserUnit())
   writeFileSync(join(tree.docs, 'copyright'), copyrightFile())
@@ -163,7 +164,6 @@ export function writeDebianTree({ root, version, cliJsPath, packageJsonPath }) {
 
   const installedSizeKb = Math.max(1, Math.ceil(
     (cliFiles.reduce((total, file) => total + statSync(join(tree.lib, file)).size, 0)
-      + statSync(join(tree.bin, 'workspace-manager')).size
       + statSync(join(tree.bin, 'wsm')).size) / 1024
   ))
   writeFileSync(join(tree.debian, 'control'), debianControl({ version, installedSizeKb }))

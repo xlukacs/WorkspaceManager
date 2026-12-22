@@ -437,6 +437,42 @@ export interface ResumeTerminalsResult {
   warnings: string[]
 }
 
+export type UpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'downloading'
+  | 'downloaded'
+  | 'installing'
+  | 'up-to-date'
+  | 'error'
+
+export interface UpdateInfo {
+  version: string
+  tagName: string
+  name: string
+  notes: string
+  releaseUrl: string
+  publishedAt: string | null
+  assetName: string | null
+  assetSize: number | null
+}
+
+export interface UpdateState {
+  status: UpdateStatus
+  currentVersion: string
+  info: UpdateInfo | null
+  /** Download progress 0..1, null when unknown or not downloading. */
+  progress: number | null
+  error: string | null
+  lastCheckedAt: number | null
+}
+
+export interface UpdateInstallResult {
+  action: 'cancelled' | 'restarting' | 'installer-opened'
+  message: string
+}
+
 export interface WorkspaceApi {
   settings: {
     get: () => Promise<AppSettings>
@@ -516,6 +552,16 @@ export interface WorkspaceApi {
     list: (workspaceId: string) => Promise<QuickLink[]>
     upsert: (input: LinkUpsertInput) => Promise<QuickLink[]>
     delete: (workspaceId: string, linkId: string) => Promise<QuickLink[]>
+  }
+  updates: {
+    getState: () => Promise<UpdateState>
+    /** Asks GitHub now; the app also checks every 15 minutes on its own. */
+    check: () => Promise<UpdateState>
+    /** Downloads the installer for the available update. */
+    download: () => Promise<UpdateState>
+    /** Confirms a second time, then restarts (or opens the installer). */
+    install: () => Promise<UpdateInstallResult>
+    subscribe: (callback: (state: UpdateState) => void) => () => void
   }
   system: {
     subscribeAppChanged: (callback: (event: { sessionId?: string }) => void) => () => void

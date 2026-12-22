@@ -10,7 +10,7 @@ describe('CLI Debian package layout', () => {
     expect(control).toContain(`Package: ${CLI_DEB_PACKAGE}`)
     expect(control).toContain('Depends: nodejs (>= 18)')
     expect(control).toContain('Architecture: all')
-    expect(systemdUserUnit()).toContain('ExecStart=/usr/bin/workspace-manager mcp --http')
+    expect(systemdUserUnit()).toContain('ExecStart=/usr/bin/wsm mcp --http')
   })
 
   it('writes launchers, systemd unit, and control metadata', async () => {
@@ -29,6 +29,8 @@ describe('CLI Debian package layout', () => {
       expect(control).toContain('Package: workspace-manager-cli')
       const launcher = await readFile(join(staging, 'usr/bin/wsm'), 'utf8')
       expect(launcher).toContain('/usr/lib/workspace-manager-cli/index.js')
+      // The desktop package owns /usr/bin/workspace-manager (the GUI).
+      await expect(stat(join(staging, 'usr/bin/workspace-manager'))).rejects.toThrow()
       const unit = await readFile(join(staging, 'usr/lib/systemd/user/workspace-manager-mcp.service'), 'utf8')
       expect(unit).toContain('--port 3847')
       // Windows has no Unix file modes; the Debian package is only built on Unix.

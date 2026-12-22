@@ -1,8 +1,72 @@
-import React, { Fragment, useMemo, type MouseEvent } from 'react'
-import { FolderPlus, PanelLeftClose, PanelLeftOpen, Pause, Play, Settings } from 'lucide-react'
+import React, { Fragment, useMemo, type MouseEvent, type ReactNode } from 'react'
+import { Download, FolderPlus, PanelLeftClose, PanelLeftOpen, Pause, Play, RefreshCw, Settings } from 'lucide-react'
 import { AppLogo } from '@renderer/components/AppLogo'
 import { SidebarTree } from '@renderer/components/SidebarTree'
 import { useAppStore, useVisibleWorkspaces } from '@renderer/store/useAppStore'
+import type { UpdateState } from '@shared/types'
+
+interface UpdateButtonModel {
+  label: string
+  title: string
+  icon: ReactNode
+  className: string
+  disabled?: boolean
+  onClick?: () => void
+}
+
+/** Compact view of the updater state for the sidebar footer. */
+function updateButtonModel(
+  state: UpdateState | null,
+  actions: { download: () => void; install: () => void; openRelease: (url: string) => void }
+): UpdateButtonModel | null {
+  const info = state?.info
+  if (!state || !info) return null
+
+  switch (state.status) {
+    case 'available':
+      return info.assetName
+        ? {
+            label: 'Update',
+            title: `Download update ${info.version}`,
+            icon: <Download size={16} strokeWidth={1.75} aria-hidden="true" />,
+            className: 'is-available',
+            onClick: actions.download
+          }
+        : {
+            label: 'Release',
+            title: `No installer for this platform was attached to ${info.version}; open the release notes`,
+            icon: <Download size={16} strokeWidth={1.75} aria-hidden="true" />,
+            className: 'is-available',
+            onClick: () => actions.openRelease(info.releaseUrl)
+          }
+    case 'downloading':
+      return {
+        label: `${Math.round((state.progress ?? 0) * 100)}%`,
+        title: `Downloading update ${info.version}…`,
+        icon: <Download size={16} strokeWidth={1.75} aria-hidden="true" />,
+        className: 'is-downloading',
+        disabled: true
+      }
+    case 'downloaded':
+      return {
+        label: 'Install',
+        title: `Install update ${info.version}`,
+        icon: <RefreshCw size={16} strokeWidth={1.75} aria-hidden="true" />,
+        className: 'is-ready',
+        onClick: actions.install
+      }
+    case 'installing':
+      return {
+        label: 'Installing',
+        title: `Installing ${info.version}…`,
+        icon: <RefreshCw size={16} strokeWidth={1.75} className="update-spin" aria-hidden="true" />,
+        className: 'is-installing',
+        disabled: true
+      }
+    default:
+      return null
+  }
+}
 
 function workspaceMonogram(name: string) {
   const parts = name.split(/[\s_-]+/).filter(Boolean)
@@ -25,6 +89,9 @@ export function Sidebar() {
   const setSelectedWorkspace = useAppStore((state) => state.setSelectedWorkspace)
   const importWorkspaces = useAppStore((state) => state.importWorkspaces)
   const toggleWorkspacePause = useAppStore((state) => state.toggleWorkspacePause)
+  const updateState = useAppStore((state) => state.updateState)
+  const downloadUpdate = useAppStore((state) => state.downloadUpdate)
+  const installUpdate = useAppStore((state) => state.installUpdate)
   const runningConsoleKey = useAppStore((state) =>
     state.terminals
       .filter((session) => session.status === 'running')
@@ -52,6 +119,16 @@ export function Sidebar() {
 
   const isWorkspacePaused = (workspaceId: string) =>
     pausedConsoleWorkspaceIds.has(workspaceId) && !runningConsoleWorkspaceIds.has(workspaceId)
+
+  const updateButton = updateButtonModel(updateState, {
+    download: () => void downloadUpdate(),
+    install: () => void installUpdate(),
+    openRelease: (url) => void window.workspaceApi.system.openExternal(url)
+  })
+  const updateBadge = sidebarCollapsed && updateState?.status === 'downloading'
+    ? `${Math.round((updateState.progress ?? 0) * 100)}%`
+    : null
+  const updateDot = sidebarCollapsed && (updateState?.status === 'available' || updateState?.status === 'downloaded')
 
   function renderWorkspacePauseButton(workspaceId: string, workspaceName: string) {
     const hasRunning = runningConsoleWorkspaceIds.has(workspaceId)
@@ -89,16 +166,33 @@ export function Sidebar() {
         <FolderPlus size={16} strokeWidth={1.75} aria-hidden="true" />
         {!sidebarCollapsed && <span>Add folders</span>}
       </button>
-      <button
-        type="button"
-        className="sidebar-footer-button"
-        title="Settings"
-        aria-label="Settings"
-        onClick={() => setSettingsOpen(true)}
-      >
-        <Settings size={16} strokeWidth={1.75} aria-hidden="true" />
-        {!sidebarCollapsed && <span>Settings</span>}
-      </button>
+      <div className="sidebar-footer-row">
+        <button
+          type="button"
+          className="sidebar-footer-button"
+          title="Settings"
+          aria-label="Settings"
+          onClick={() => setSettingsOpen(true)}
+        >
+          <Settings size={16} strokeWidth={1.75} aria-hidden="true" />
+          {!sidebarCollapsed && <span>Settings</span>}
+        </button>
+        {updateButton && (
+          <button
+            type="button"
+            className={`sidebar-footer-button sidebar-update-button ${updateButton.className}`}
+            title={updateButton.title}
+            aria-label={updateButton.title}
+            disabled={updateButton.disabled}
+            onClick={updateButton.onClick}
+          >
+            {updateButton.icon}
+            {!sidebarCollapsed && <span>{updateButton.label}</span>}
+            {updateBadge && <span className="sidebar-update-badge" aria-hidden="true">{updateBadge}</span>}
+            {updateDot && <span className="sidebar-update-dot" aria-hidden="true" />}
+          </button>
+        )}
+      </div>
     </div>
   )
 

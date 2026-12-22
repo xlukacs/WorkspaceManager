@@ -7,6 +7,7 @@ mod pty;
 mod scan;
 mod shell;
 mod store;
+mod updater;
 mod workspaces;
 
 use ipc::Backend;
@@ -53,8 +54,11 @@ async fn pick_certificate(app: &AppHandle) -> Option<String> {
 }
 
 #[tauri::command]
-async fn ipc(app: AppHandle, backend: State<'_, Backend>, channel: String, args: Option<Vec<Value>>) -> Result<Value, String> {
+async fn ipc(app: AppHandle, backend: State<'_, Backend>, updater: State<'_, Arc<updater::Updater>>, channel: String, args: Option<Vec<Value>>) -> Result<Value, String> {
     let mut args = args.unwrap_or_default();
+    if channel.starts_with("updates.") {
+        return updater.dispatch(&channel, &args).await;
+    }
     match channel.as_str() {
         "workspaces.importCandidates" => {
             let mode = args.first().and_then(|input| input.get("mode")).and_then(Value::as_str).unwrap_or("paths").to_string();
@@ -205,6 +209,15 @@ fn main() {
         .manage(backend)
         .invoke_handler(tauri::generate_handler![ipc, pty_spawn, pty_write, pty_resize, pty_kill])
         .setup(move |app| {
+            // GitHub release checks every 15 minutes; downloads and installs
+            // stay user-initiated, with a second confirmation before restart.
+            let updater = Arc::new(updater::Updater::new(app.handle()));
+            // Packaged builds check in the background; dev builds keep the
+            // manual "Check for updates" so testing never installs over a dev run.
+            if !cfg!(debug_assertions) {
+                updater.start();
+            }
+            app.manage(updater);
             let server = cli_server::start(app.handle().clone(), setup_backend.clone())
                 .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
             app.manage(server);

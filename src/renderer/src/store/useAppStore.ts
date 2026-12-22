@@ -38,7 +38,8 @@ import {
   type RunAction,
   type TerminalExitEvent,
   type TerminalOutputEvent,
-  type TerminalSession
+  type TerminalSession,
+  type UpdateState
 } from '@shared/types'
 
 async function convertRepoToWorktreesViaApi(workspaceId: string): Promise<WorkspaceRecord> {
@@ -122,6 +123,15 @@ interface AppState {
   importError: string | null
   bootstrapped: boolean
   lastActionError: string | null
+  /** Latest state pushed by the main process updater. */
+  updateState: UpdateState | null
+  /** Version whose notice the user hid with "Later". */
+  dismissedUpdateVersion: string | null
+  handleUpdateState: (state: UpdateState) => void
+  checkForUpdates: () => Promise<void>
+  downloadUpdate: () => Promise<void>
+  installUpdate: () => Promise<void>
+  dismissUpdateNotice: () => void
   /** Cleanup runs per workspace; they outlive the worktrees dialog. */
   worktreeCleanupJobs: Record<string, WorktreeCleanupJob>
   bootstrap: () => Promise<void>
@@ -340,15 +350,18 @@ export const useAppStore = create<AppState>((set, get) => {
   importError: null,
   bootstrapped: false,
   lastActionError: null,
+  updateState: null,
+  dismissedUpdateVersion: null,
   worktreeCleanupJobs: {},
   async bootstrap() {
-    const [groups, workspaces, terminals, migrationNotes, savedUi, settings] = await Promise.all([
+    const [groups, workspaces, terminals, migrationNotes, savedUi, settings, updateState] = await Promise.all([
       window.workspaceApi.groups.list(),
       window.workspaceApi.workspaces.list(),
       window.workspaceApi.terminals.restore(),
       window.workspaceApi.system.migrationNotes(),
       window.workspaceApi.ui.get(),
-      window.workspaceApi.settings?.get() ?? Promise.resolve(normalizeSettings())
+      window.workspaceApi.settings?.get() ?? Promise.resolve(normalizeSettings()),
+      window.workspaceApi.updates?.getState().catch(() => null) ?? Promise.resolve(null)
     ])
     const sortedTerminals = sortTerminals(terminals)
     const ui = normalizeUiState(savedUi, groups, workspaces)
@@ -360,6 +373,7 @@ export const useAppStore = create<AppState>((set, get) => {
         groups: sortGroups(groups),
         settings,
         migrationNotes,
+        updateState: get().updateState ?? updateState,
         workspaces: workspaces.map(normalizeWorkspaceRecord),
         terminals: sortedTerminals,
         bootstrapped: true,
@@ -418,6 +432,33 @@ export const useAppStore = create<AppState>((set, get) => {
   },
   clearActionError() {
     set({ lastActionError: null })
+  },
+  handleUpdateState(updateState) {
+    set({ updateState })
+  },
+  dismissUpdateNotice() {
+    set((state) => ({ dismissedUpdateVersion: state.updateState?.info?.version ?? null }))
+  },
+  async checkForUpdates() {
+    try {
+      set({ updateState: await window.workspaceApi.updates.check() })
+    } catch (error) {
+      set({ lastActionError: `Could not check for updates: ${error instanceof Error ? error.message : String(error)}` })
+    }
+  },
+  async downloadUpdate() {
+    try {
+      set({ updateState: await window.workspaceApi.updates.download() })
+    } catch (error) {
+      set({ lastActionError: `Could not download the update: ${error instanceof Error ? error.message : String(error)}` })
+    }
+  },
+  async installUpdate() {
+    try {
+      await window.workspaceApi.updates.install()
+    } catch (error) {
+      set({ lastActionError: `Could not install the update: ${error instanceof Error ? error.message : String(error)}` })
+    }
   },
   setSearch(value) {
     set({ search: value })
