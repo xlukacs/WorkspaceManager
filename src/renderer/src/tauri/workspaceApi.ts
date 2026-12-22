@@ -127,6 +127,13 @@ const api: WorkspaceApi = {
     upsert: (input) => call('links.upsert', input),
     delete: (workspaceId, linkId) => call('links.delete', workspaceId, linkId)
   },
+  updates: {
+    getState: () => call('updates.getState'),
+    check: () => call('updates.check'),
+    download: () => call('updates.download'),
+    install: () => call('updates.install'),
+    subscribe: (callback) => subscribe('updates:state', callback)
+  },
   system: {
     openWorkspace: (workspaceId, path) => call('system.openWorkspace', workspaceId, path),
     subscribeAppChanged: (callback) => subscribe('app:changed', callback),

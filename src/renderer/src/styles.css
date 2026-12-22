@@ -386,6 +386,90 @@ input[type='radio'] {
   box-shadow: var(--shadow-pop);
 }
 
+.update-notice {
+  position: fixed;
+  z-index: 110;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: grid;
+  gap: 10px;
+  width: min(540px, calc(100vw - 32px));
+  padding: 14px 16px;
+  border: 1px solid var(--rule-strong);
+  border-left: 3px solid var(--focus);
+  border-radius: var(--r-md);
+  background: var(--raised);
+  box-shadow: var(--shadow-pop);
+}
+
+.update-notice-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.update-notice-copy {
+  display: grid;
+  gap: 2px;
+}
+
+.update-notice-copy strong {
+  font-size: var(--fs-md);
+  font-weight: 600;
+}
+
+.update-notice-copy .muted {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: var(--fs-sm);
+}
+
+.update-notice-dismiss {
+  flex: none;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 18px;
+  line-height: 1;
+}
+
+.update-notice-dismiss:hover {
+  color: var(--ink);
+}
+
+.update-progress {
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--well);
+}
+
+.update-progress span {
+  display: block;
+  height: 100%;
+  background: var(--focus);
+  transition: width 160ms linear;
+}
+
+.update-notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.update-notice-actions button {
+  height: 30px;
+}
+
+.update-notice-error {
+  margin: 0;
+  color: var(--fault);
+  font-size: var(--fs-sm);
+}
+
 /* ---------- Sidebar ---------- */
 
 .sidebar {
@@ -889,6 +973,75 @@ input[type='radio'] {
   color: var(--ink);
 }
 
+/* Settings keeps the left side; the update action sits to its right. */
+.sidebar-footer-row {
+  display: flex;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sidebar-footer-row > .sidebar-footer-button:first-child {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.sidebar-update-button {
+  position: relative;
+  flex: none;
+  width: auto;
+  justify-content: center;
+}
+
+.sidebar-update-button.is-available {
+  color: var(--focus);
+}
+
+.sidebar-update-button.is-downloading {
+  color: var(--ink-2);
+}
+
+.sidebar-update-button.is-ready {
+  color: var(--live);
+}
+
+.sidebar-update-button.is-installing {
+  color: var(--hold);
+}
+
+.sidebar-update-badge,
+.sidebar-update-dot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+}
+
+.sidebar-update-badge {
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--raised);
+  color: var(--ink-2);
+  font-family: var(--font-code);
+  font-size: 9px;
+  line-height: 13px;
+}
+
+.sidebar-update-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.update-spin {
+  animation: update-spin 1.2s linear infinite;
+}
+
+@keyframes update-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 /* Collapsed rail */
 .sidebar.collapsed {
   align-items: center;
@@ -1018,6 +1171,11 @@ input[type='radio'] {
   justify-content: center;
   width: 36px;
   padding: 0;
+}
+
+.sidebar.collapsed .sidebar-footer-row {
+  flex-direction: column;
+  align-items: center;
 }
 
 /* ---------- Workspace ---------- */

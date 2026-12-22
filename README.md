@@ -107,6 +107,17 @@ The **Verify desktop app** GitHub Actions workflow builds Linux, Windows and mac
 
 Download the artifacts from one successful run when preparing a release. Upgrade the Linux desktop and CLI together, then restart the desktop. The workflow builds unsigned packages and does not publish a release. See [the integration plan](docs/integration-plan.md) for acceptance status.
 
+### In-app updates
+
+Packaged builds check the latest GitHub release every 15 minutes and show a
+notice when a newer version exists. Downloading is a click, and installing is a
+second step with its own confirmation: on Windows the NSIS installer starts and
+the app restarts; on Linux the downloaded `.deb` is opened in the system
+installer. Checks are silent on failure and never interrupt running consoles.
+The updater lives in `src-tauri/src/updater.rs`; the renderer-facing version
+status text and the update notice are in `src/shared/update.ts` and
+`src/renderer/src/components/UpdateNotice.tsx`.
+
 ## Windows Build Prerequisites
 
 Install Rust (stable, MSVC toolchain) and the WebView2 runtime (included in Windows 11), then run `pnpm install`. Tauri uses the icons in `src-tauri/icons/`; regenerate them from `src/assets/logo.png` with `pnpm tauri icon src/assets/logo.png` if the branding changes.

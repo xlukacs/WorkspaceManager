@@ -34,6 +34,7 @@ import type {
   ToggleFavoriteInput,
   WorkspaceApi,
   UiState,
+  UpdateState,
   WorkspaceRecord,
   LegacyWorkspacePackage
 } from '@shared/types'
@@ -66,6 +67,14 @@ const exitListeners = new Set<(event: TerminalExitEvent) => void>()
 const cleanupProgressListeners = new Set<(event: GitCleanupProgressEvent) => void>()
 const MOCK_CLEANUP_REMOVE_MS = 900
 const exitTimers = new Map<string, number>()
+const browserUpdateState: UpdateState = {
+  status: 'idle',
+  currentVersion: '0.1.0',
+  info: null,
+  progress: null,
+  error: null,
+  lastCheckedAt: null
+}
 
 function secondsAgo(seconds: number) {
   return Math.floor(Date.now() / 1000) - seconds
@@ -1527,6 +1536,13 @@ const browserApi: WorkspaceApi = {
       upsertWorkspace({ ...workspace, quickLinks })
       return clone(quickLinks)
     }
+  },
+  updates: {
+    async getState() { return clone(browserUpdateState) },
+    async check() { return clone(browserUpdateState) },
+    async download() { return clone(browserUpdateState) },
+    async install() { return { action: 'cancelled' as const, message: '' } },
+    subscribe() { return () => {} }
   },
   system: {
     async openWorkspace(workspaceId, path) {

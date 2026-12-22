@@ -4,6 +4,7 @@ import { AppLogo } from '@renderer/components/AppLogo'
 import { Sidebar } from '@renderer/components/Sidebar'
 import { WorkspacePanel } from '@renderer/components/WorkspacePanel'
 import { ImportDrawer } from '@renderer/components/ImportDrawer'
+import { UpdateNotice } from '@renderer/components/UpdateNotice'
 import { useWorkspaceHotkeys } from '@renderer/hooks/useWorkspaceHotkeys'
 import { useAppStore, useSelectedWorkspace } from '@renderer/store/useAppStore'
 
@@ -94,8 +95,12 @@ function AppContent() {
     const unsubscribeCleanup = window.workspaceApi.git?.subscribeCleanupProgress?.((event) =>
       useAppStore.getState().handleWorktreeCleanupProgress(event)
     )
+    const unsubscribeUpdate = window.workspaceApi.updates?.subscribe((state) =>
+      useAppStore.getState().handleUpdateState(state)
+    )
     return () => {
       unsubscribeCleanup?.()
+      unsubscribeUpdate?.()
       unsubscribeAppChanged?.()
       unsubscribeOutput()
       unsubscribeExit()
@@ -160,6 +165,7 @@ function AppContent() {
           </main>
         )}
         <ImportDrawer />
+        <UpdateNotice />
         {settingsOpen && <SettingsDialog />}
       </div>
   )
