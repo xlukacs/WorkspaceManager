@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { memo, startTransition, useEffect, useMemo, useState } from 'react'
 import {
   ArrowDown,
   ArrowUp,
@@ -15,6 +15,8 @@ import { useAppStore } from '@renderer/store/useAppStore'
 import { CommandGroupHeader, PrerequisiteSelect, commandKindLabel, groupMatchesSearch } from '@renderer/components/commandGroups'
 
 const COMMAND_SEARCH_DEBOUNCE_MS = 250
+/** More than fits on screen; the rest of a big workspace follows right after the first paint. */
+const FIRST_PAINT_COMMANDS = 40
 const iconProps = { strokeWidth: 1.75, 'aria-hidden': true as const }
 
 function prerequisiteSummary(command: CommandDescriptor) {
@@ -48,6 +50,16 @@ function commandMatchesSearch(command: CommandDescriptor, query: string) {
   return searchable.includes(query)
 }
 
+/** Whole groups, until they hold `limit` commands. */
+function firstGroups(groups: CommandGroup[], limit: number) {
+  let count = 0
+  return groups.filter((group) => {
+    const include = count < limit
+    count += group.commands.length
+    return include
+  })
+}
+
 function filterCommandGroups(groups: CommandGroup[], query: string) {
   if (!query) return groups
 
@@ -59,7 +71,7 @@ function filterCommandGroups(groups: CommandGroup[], query: string) {
     .filter((group) => group.commands.length > 0)
 }
 
-export function CommandPanel({ workspace }: { workspace: WorkspaceRecord }) {
+export const CommandPanel = memo(function CommandPanel({ workspace }: { workspace: WorkspaceRecord }) {
   const commandList = useAppStore((state) => state.commandLists[workspace.id])
   const runCommand = useAppStore((state) => state.runCommand)
   const toggleFavoriteCommand = useAppStore((state) => state.toggleFavoriteCommand)
@@ -69,6 +81,8 @@ export function CommandPanel({ workspace }: { workspace: WorkspaceRecord }) {
   const [pendingAddId, setPendingAddId] = useState('')
   const [searchDraft, setSearchDraft] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
+  const [completeFor, setCompleteFor] = useState<string | null>(null)
+  const complete = completeFor === workspace.id
 
   const allCommands = useMemo(
     () => commandList ? uniqueCommands(commandList.groups.flatMap((group) => group.commands)) : [],
@@ -90,7 +104,15 @@ export function CommandPanel({ workspace }: { workspace: WorkspaceRecord }) {
     () => commandList ? filterCommandGroups(commandList.groups, normalizedSearchQuery) : [],
     [commandList, normalizedSearchQuery]
   )
+  const visibleGroups = useMemo(
+    () => complete ? filteredGroups : firstGroups(filteredGroups, FIRST_PAINT_COMMANDS),
+    [complete, filteredGroups]
+  )
   const hasSearchResults = filteredFavorites.length > 0 || filteredGroups.some((group) => group.commands.length > 0)
+
+  useEffect(() => {
+    if (!complete && commandList) startTransition(() => setCompleteFor(workspace.id))
+  }, [complete, commandList, workspace.id])
 
   useEffect(() => {
     if (searchDraft === searchQuery) return
@@ -223,7 +245,7 @@ export function CommandPanel({ workspace }: { workspace: WorkspaceRecord }) {
           </div>
         )}
 
-        {filteredGroups.map((group) => (
+        {visibleGroups.map((group) => (
           <div key={group.key} className="command-group">
             <CommandGroupHeader group={group} />
             <div className="command-grid">
@@ -395,4 +417,4 @@ export function CommandPanel({ workspace }: { workspace: WorkspaceRecord }) {
       )}
     </div>
   )
-}
+})

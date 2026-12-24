@@ -554,7 +554,8 @@ fn start_custom(app: &AppHandle, backend: &ipc::Backend, leases: &LeaseManager, 
         backend.store.push_entry("terminals", session.clone());
         let run_token = ipc::begin_run(&backend.store, &session_id);
         let step = json!({ "shellLine": session["shellLine"], "cwd": session["cwd"], "pythonEnvironment": Value::Null });
-        ipc::spawn_step(app, &backend.pty, &backend.store, &session_id, &step, None, &run_token)?;
+        ipc::spawn_step(app, &backend.pty, &backend.store, &session_id, &step, None, &run_token)
+            .inspect_err(|_| backend.store.end_run(&run_token))?;
         select_workspace(&backend.store, &workspace);
         Ok(json!({ "sessionId": session_id }))
     })
@@ -585,21 +586,21 @@ fn run_result(session: &Value, timed_out: bool) -> Value {
 fn wait_for_session(store: &Store, pty: &crate::pty::PtyManager, session_id: &str, timeout_ms: u64) -> Result<Value, String> {
     let deadline = now_ms() + timeout_ms;
     loop {
-        let session = store
-            .array("terminals")
-            .into_iter()
-            .find(|session| session.get("id").and_then(Value::as_str) == Some(session_id))
-            .ok_or("The console disappeared before it finished.")?;
-        if session.get("status").and_then(Value::as_str) != Some("running") {
+        let running = store.read("terminals", |sessions| {
+            sessions.iter().find(|session| session.get("id").and_then(Value::as_str) == Some(session_id))
+                .map(|session| session.get("status").and_then(Value::as_str) == Some("running"))
+        }).ok_or("The console disappeared before it finished.")?;
+        if !running {
+            let session = store.entry("terminals", session_id).ok_or("The console disappeared before it finished.")?;
             return Ok(run_result(&session, false));
         }
         if now_ms() >= deadline {
             let _ = pty.kill(session_id);
-            let _ = store.update_entry("terminals", session_id, |entry| {
+            let _ = store.update_session(session_id, |entry| {
                 entry["status"] = json!("stopped");
                 entry["exitCode"] = json!(124);
             });
-            let session = store.array("terminals").into_iter().find(|session| session.get("id").and_then(Value::as_str) == Some(session_id)).unwrap_or(session);
+            let session = store.entry("terminals", session_id).ok_or("The console disappeared before it finished.")?;
             return Ok(run_result(&session, true));
         }
         thread::sleep(Duration::from_millis(50));
@@ -629,7 +630,7 @@ fn dispatch(app: &AppHandle, backend: &ipc::Backend, leases: &LeaseManager, requ
         }
         "output" => {
             let id = request.get("sessionId").and_then(Value::as_str).ok_or("Unknown session.")?;
-            let session = backend.store.array("terminals").into_iter().find(|session| session.get("id").and_then(Value::as_str) == Some(id)).ok_or("Unknown session.")?;
+            let session = backend.store.entry("terminals", id).ok_or("Unknown session.")?;
             let limit = request.get("limitKb").and_then(Value::as_u64).unwrap_or(16).clamp(1, 256) as usize;
             let buffer = session.get("buffer").and_then(Value::as_str).unwrap_or_default();
             let mut bytes = buffer.as_bytes();
@@ -640,7 +641,7 @@ fn dispatch(app: &AppHandle, backend: &ipc::Backend, leases: &LeaseManager, requ
             let workspace = if let Some(query) = request.get("workspace").and_then(Value::as_str) {
                 Some(find_workspace(&backend.store, query)?)
             } else if let Some(session_id) = request.get("sessionId").and_then(Value::as_str) {
-                let session = backend.store.array("terminals").into_iter().find(|session| session.get("id").and_then(Value::as_str) == Some(session_id)).ok_or("Unknown session.")?;
+                let session = backend.store.entry("terminals", session_id).ok_or("Unknown session.")?;
                 let workspace = session.get("workspaceId").and_then(Value::as_str).unwrap_or_default();
                 Some(find_workspace(&backend.store, workspace)?)
             } else { None };
@@ -707,7 +708,7 @@ fn dispatch(app: &AppHandle, backend: &ipc::Backend, leases: &LeaseManager, requ
                 if request.get("workspace").is_some() || request.get("group").is_some() {
                     return Err("Choose a session or a workspace/group.".into());
                 }
-                let session = backend.store.array("terminals").into_iter().find(|session| session.get("id").and_then(Value::as_str) == Some(session_id)).ok_or("Unknown session.")?;
+                let session = backend.store.entry("terminals", session_id).ok_or("Unknown session.")?;
                 let workspace_id = session.get("workspaceId").and_then(Value::as_str).ok_or("Unknown workspace for session.")?;
                 let workspace = find_workspace(&backend.store, workspace_id)?;
                 let scopes = vec![scope_of(&workspace)];
@@ -715,7 +716,7 @@ fn dispatch(app: &AppHandle, backend: &ipc::Backend, leases: &LeaseManager, requ
                     if backend.pty.is_live(session_id) {
                         let _ = backend.pty.kill(session_id);
                     }
-                    backend.store.update_entry("terminals", session_id, |entry| entry["status"] = json!("stopped"));
+                    backend.store.update_session(session_id, |entry| entry["status"] = json!("stopped"));
                     Ok(())
                 })?;
                 changed(Some(session_id));
@@ -754,7 +755,7 @@ fn dispatch(app: &AppHandle, backend: &ipc::Backend, leases: &LeaseManager, requ
             let mut scopes: Vec<String> = backend.store.array("workspaces").iter().map(scope_of).collect();
             scopes.extend(backend.store.array("groups").iter().filter_map(|group| group.get("id").and_then(Value::as_str).map(|id| format!("group:{id}"))));
             leases.control(backend, &scopes, request.get("leaseId").and_then(Value::as_str), || {
-                for session in backend.store.array("terminals") {
+                for session in backend.store.sessions(|_| true) {
                     if let Some(id) = session.get("id").and_then(Value::as_str) {
                         let _ = backend.pty.kill(id);
                     }

@@ -1,4 +1,4 @@
-import React, { Fragment, useMemo, type MouseEvent, type ReactNode } from 'react'
+import React, { Fragment, memo, useMemo, type MouseEvent, type ReactNode } from 'react'
 import { Download, FolderPlus, PanelLeftClose, PanelLeftOpen, Pause, Play, RefreshCw, Settings } from 'lucide-react'
 import { AppLogo } from '@renderer/components/AppLogo'
 import { SidebarTree } from '@renderer/components/SidebarTree'
@@ -80,7 +80,7 @@ function beginSidebarAction(event: MouseEvent<HTMLButtonElement>) {
   event.stopPropagation()
 }
 
-export function Sidebar() {
+export const Sidebar = memo(function Sidebar() {
   const setSettingsOpen = useAppStore((state) => state.setSettingsOpen)
   const groups = useAppStore((state) => state.groups)
   const selectedWorkspaceId = useAppStore((state) => state.selectedWorkspaceId)
@@ -268,4 +268,4 @@ export function Sidebar() {
       )}
     </aside>
   )
-}
+})

@@ -315,6 +315,10 @@ export interface TerminalSession {
   updatedAt: number
   exitCode: number | null
   buffer: string
+  /** Where `buffer` ends in everything the console ever printed, in string length. */
+  outputEnd?: number
+  /** The run that set `status`. */
+  runToken?: string
   restorable: boolean
 }
 
@@ -349,11 +353,14 @@ export interface WorkspaceCandidate {
 export interface TerminalOutputEvent {
   sessionId: string
   chunk: string
+  /** Where `chunk` ends, on the same scale as `TerminalSession.outputEnd`. */
+  end?: number | null
 }
 
 export interface TerminalExitEvent {
   sessionId: string
   exitCode: number
+  runToken?: string
 }
 
 export interface GroupCreateInput {

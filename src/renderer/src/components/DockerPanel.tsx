@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { memo, useEffect, useMemo, useState } from 'react'
 import {
   ArrowDown,
   ArrowUp,
@@ -25,7 +25,7 @@ function uniqueCommands(commands: DockerCommandDescriptor[]) {
   return commands.filter((command, index, values) => values.findIndex((item) => item.id === command.id) === index)
 }
 
-export function DockerPanel({ workspace }: { workspace: WorkspaceRecord }) {
+export const DockerPanel = memo(function DockerPanel({ workspace }: { workspace: WorkspaceRecord }) {
   const dockerList = useAppStore((state) => state.dockerLists[workspace.id])
   const commandList = useAppStore((state) => state.commandLists[workspace.id])
   const runDockerCommand = useAppStore((state) => state.runDockerCommand)
@@ -311,4 +311,4 @@ export function DockerPanel({ workspace }: { workspace: WorkspaceRecord }) {
       )}
     </div>
   )
-}
+})

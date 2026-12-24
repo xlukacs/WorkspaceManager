@@ -8,8 +8,13 @@ import {
   workspaceGetDetailsCreateWorktreeKey,
   workspaceGetDetailsRemoveWorktreeKey
 } from '@shared/gitWorktreeBridge'
-import { createRafBatch } from '@shared/debounce'
-import { appendTerminalBuffer, containsDomRendererLeak } from '@shared/terminalBuffer'
+import {
+  appendConsoleOutput,
+  clearConsoleOutput,
+  dropConsoleOutput,
+  lastConsoleOutputAt,
+  seedConsoleOutput
+} from '@renderer/store/consoleOutput'
 import { normalizeComparePath, resolveMainWorktreePath, resolveSelectedWorktreePath } from '@shared/worktreeExecution'
 import { normalizeWorkspaceRecord } from '@shared/workspaceModel'
 import {
@@ -246,14 +251,43 @@ function applyRemovedWorktrees(
   }
 }
 
+/** Output does not touch the session record, so its time comes from the output log. */
+function lastActivity(session: TerminalSession) {
+  return Math.max(session.updatedAt, lastConsoleOutputAt(session.id))
+}
+
 function sortTerminals(terminals: TerminalSession[]) {
   return [...terminals].sort((left, right) => {
     if (left.pinned !== right.pinned) return left.pinned ? -1 : 1
-    return right.updatedAt - left.updatedAt
+    return lastActivity(right) - lastActivity(left)
   })
 }
 
-function replaceTerminal(terminals: TerminalSession[], nextSession: TerminalSession) {
+/** How each console's last run ended, so a reply sent before the exit can't revive it. */
+const recentExits = new Map<string, TerminalExitEvent>()
+const MAX_RECENT_EXITS = 50
+
+function rememberExit(event: TerminalExitEvent) {
+  recentExits.delete(event.sessionId)
+  recentExits.set(event.sessionId, event)
+  if (recentExits.size > MAX_RECENT_EXITS) recentExits.delete(recentExits.keys().next().value!)
+}
+
+function exitedStatus(exitCode: number) {
+  return exitCode === 0 ? 'exited' as const : 'failed' as const
+}
+
+/** Hand a session's history to the output log; the store keeps only its metadata. */
+function adoptSession(session: TerminalSession): TerminalSession {
+  seedConsoleOutput(session.id, session.buffer ?? '', session.outputEnd)
+  const adopted = session.buffer ? { ...session, buffer: '' } : session
+  const exit = recentExits.get(session.id)
+  if (session.status !== 'running' || !exit?.runToken || exit.runToken !== session.runToken) return adopted
+  return { ...adopted, status: exitedStatus(exit.exitCode), exitCode: exit.exitCode }
+}
+
+function replaceTerminal(terminals: TerminalSession[], incoming: TerminalSession) {
+  const nextSession = adoptSession(incoming)
   const index = terminals.findIndex((session) => session.id === nextSession.id)
   if (index === -1) return sortTerminals([nextSession, ...terminals])
   const copy = [...terminals]
@@ -298,26 +332,28 @@ function navigationState(state: UiState): UiState {
   }
 }
 
-export const useAppStore = create<AppState>((set, get) => {
-  const queueTerminalOutput = createRafBatch<TerminalOutputEvent>((events) => {
-    const chunks = new Map<string, string>()
-    for (const event of events) {
-      chunks.set(event.sessionId, `${chunks.get(event.sessionId) ?? ''}${event.chunk}`)
-    }
+/** The newest command list request per workspace; an older reply is dropped. */
+const listRequests = new Map<string, symbol>()
 
-    const updatedAt = Date.now()
-    set((state) => ({
-      terminals: state.terminals.map((session) => {
-        const chunk = chunks.get(session.id)
-        if (!chunk) return session
-        return {
-          ...session,
-          buffer: appendTerminalBuffer(session.buffer, chunk),
-          updatedAt
-        }
-      })
-    }))
-  })
+export const useAppStore = create<AppState>((set, get) => {
+  async function loadCommandLists(workspaceId: string) {
+    const request = Symbol(workspaceId)
+    listRequests.set(workspaceId, request)
+    try {
+      const [commands, docker] = await Promise.all([
+        window.workspaceApi.commands.list(workspaceId),
+        window.workspaceApi.docker.list(workspaceId)
+      ])
+      if (listRequests.get(workspaceId) !== request) return
+      if (!get().workspaces.some((entry) => entry.id === workspaceId)) return
+      set((state) => ({
+        commandLists: { ...state.commandLists, [workspaceId]: commands },
+        dockerLists: { ...state.dockerLists, [workspaceId]: docker }
+      }))
+    } finally {
+      if (listRequests.get(workspaceId) === request) listRequests.delete(workspaceId)
+    }
+  }
 
   return {
   settings: normalizeSettings(), settingsOpen: false,
@@ -363,7 +399,7 @@ export const useAppStore = create<AppState>((set, get) => {
       window.workspaceApi.settings?.get() ?? Promise.resolve(normalizeSettings()),
       window.workspaceApi.updates?.getState().catch(() => null) ?? Promise.resolve(null)
     ])
-    const sortedTerminals = sortTerminals(terminals)
+    const sortedTerminals = sortTerminals(terminals.map(adoptSession))
     const ui = normalizeUiState(savedUi, groups, workspaces)
     const selectedWorkspace = workspaces.find((workspace) => workspace.id === ui.selectedWorkspaceId)
 
@@ -382,22 +418,7 @@ export const useAppStore = create<AppState>((set, get) => {
       })
     })
 
-    if (selectedWorkspace) {
-      const [commandList, dockerList] = await Promise.all([
-        window.workspaceApi.commands.list(selectedWorkspace.id),
-        window.workspaceApi.docker.list(selectedWorkspace.id)
-      ])
-      set((state) => ({
-        commandLists: {
-          ...state.commandLists,
-          [selectedWorkspace.id]: commandList
-        },
-        dockerLists: {
-          ...state.dockerLists,
-          [selectedWorkspace.id]: dockerList
-        }
-      }))
-    }
+    if (selectedWorkspace) await loadCommandLists(selectedWorkspace.id)
     await window.workspaceApi.workspaces.startupRescan()
   },
   async dismissMigrationNotes() {
@@ -411,12 +432,11 @@ export const useAppStore = create<AppState>((set, get) => {
   async handleWorkspaceUpdate(workspace) {
     if (!get().workspaces.some((entry) => entry.id === workspace.id)) return
     set((state) => ({ workspaces: replaceWorkspace(state.workspaces, workspace) }))
+    // Lists load when a workspace is first opened; only refresh the ones in use
+    // or on their way, whose reply may still describe the previous scan.
+    if (!get().commandLists[workspace.id] && !listRequests.has(workspace.id) && get().selectedWorkspaceId !== workspace.id) return
     try {
-      const [commands, docker] = await Promise.all([
-        window.workspaceApi.commands.list(workspace.id), window.workspaceApi.docker.list(workspace.id)
-      ])
-      if (!get().workspaces.some((entry) => entry.id === workspace.id)) return
-      set((state) => ({ commandLists: { ...state.commandLists, [workspace.id]: commands }, dockerLists: { ...state.dockerLists, [workspace.id]: docker } }))
+      await loadCommandLists(workspace.id)
     } catch (error) {
       set({ lastActionError: error instanceof Error ? error.message : String(error) })
     }
@@ -504,20 +524,7 @@ export const useAppStore = create<AppState>((set, get) => {
       consoleFullscreen: false
     }))
     if (!workspaceId || (get().commandLists[workspaceId] && get().dockerLists[workspaceId])) return
-    const [commands, docker] = await Promise.all([
-      window.workspaceApi.commands.list(workspaceId),
-      window.workspaceApi.docker.list(workspaceId)
-    ])
-    set((state) => ({
-      commandLists: {
-        ...state.commandLists,
-        [workspaceId]: commands
-      },
-      dockerLists: {
-        ...state.dockerLists,
-        [workspaceId]: docker
-      }
-    }))
+    await loadCommandLists(workspaceId)
   },
   async createGroup(name) {
     const group = await window.workspaceApi.groups.create({ name })
@@ -742,7 +749,7 @@ export const useAppStore = create<AppState>((set, get) => {
     awaitedCleanups.add(workspaceId)
     try {
       const result = await cleanupGitWorktreesViaApi(input)
-      const terminals = await window.workspaceApi.terminals.list()
+      const terminals = (await window.workspaceApi.terminals.list()).map(adoptSession)
       set((state) => ({
         ...applyRemovedWorktrees(state, result.workspace, result.removedPaths, terminals),
         lastActionError: result.errors.length > 0 ? result.errors.join('\n') : null
@@ -798,7 +805,7 @@ export const useAppStore = create<AppState>((set, get) => {
       ])
         .then(([workspace, terminals]) => {
           if (!workspace) return
-          set((state) => applyRemovedWorktrees(state, normalizeWorkspaceRecord(workspace), update.removedPaths, terminals))
+          set((state) => applyRemovedWorktrees(state, normalizeWorkspaceRecord(workspace), update.removedPaths, terminals.map(adoptSession)))
         })
         .catch(() => undefined)
       return
@@ -821,7 +828,7 @@ export const useAppStore = create<AppState>((set, get) => {
   async removeGitWorktree(workspaceId, worktreePath) {
     try {
       const result = await removeGitWorktreeViaApi({ workspaceId, worktreePath })
-      const terminals = await window.workspaceApi.terminals.list()
+      const terminals = (await window.workspaceApi.terminals.list()).map(adoptSession)
       set((state) => applyRemovedWorktrees(state, result.workspace, [result.worktreePath], terminals))
     } catch (error) {
       set({
@@ -1094,6 +1101,7 @@ export const useAppStore = create<AppState>((set, get) => {
   async clearTerminal(sessionId) {
     const session = await window.workspaceApi.terminals.clear(sessionId)
     if (!session) return
+    clearConsoleOutput(sessionId, session.outputEnd)
     set((state) => ({
       terminals: replaceTerminal(state.terminals, session)
     }))
@@ -1215,17 +1223,17 @@ export const useAppStore = create<AppState>((set, get) => {
     }))
   },
   handleTerminalOutput(event) {
-    if (containsDomRendererLeak(event.chunk)) return
-    queueTerminalOutput(event)
+    appendConsoleOutput(event.sessionId, event.chunk, event.end)
   },
   handleTerminalExit(event) {
+    rememberExit(event)
     set((state) => ({
       terminals: state.terminals.map((session) =>
         session.id === event.sessionId
           ? {
               ...session,
               exitCode: event.exitCode,
-              status: session.status === 'stopped' ? 'stopped' : event.exitCode === 0 ? 'exited' : 'failed',
+              status: session.status === 'stopped' ? 'stopped' : exitedStatus(event.exitCode),
               updatedAt: Date.now()
             }
           : session
@@ -1243,8 +1251,12 @@ function uniqueWorkspaces(existing: WorkspaceRecord[], incoming: WorkspaceRecord
   return Array.from(map.values())
 }
 
-// Navigation changes are infrequent; terminal output never writes ui state.
+// Navigation changes are infrequent; terminal output never reaches the store.
 useAppStore.subscribe((state, previous) => {
+  if (state.terminals !== previous.terminals) {
+    const live = new Set(state.terminals.map((session) => session.id))
+    for (const session of previous.terminals) if (!live.has(session.id)) dropConsoleOutput(session.id)
+  }
   if (!state.bootstrapped) return
   const visible = visibleTerminals(state)
   if (!visible.some((session) => session.id === state.activeTerminalId) && state.activeTerminalId !== (visible[0]?.id ?? null)) {
@@ -1261,8 +1273,7 @@ useAppStore.subscribe((state, previous) => {
 })
 
 export function useSelectedWorkspace(): WorkspaceRecord | null {
-  const { workspaces, selectedWorkspaceId } = useAppStore()
-  return workspaces.find((workspace) => workspace.id === selectedWorkspaceId) ?? null
+  return useAppStore((state) => state.workspaces.find((workspace) => workspace.id === state.selectedWorkspaceId) ?? null)
 }
 
 /** Sidebar order, filtered by the search box (names, paths and detected projects). */

@@ -1356,11 +1356,12 @@ const browserApi: WorkspaceApi = {
         workspacePaused: false,
         exitCode: null,
         shellLine: nextRunPlan.shellLine,
-        buffer: createTerminalBuffer(workspace, nextRunPlan),
+        buffer: `${session.buffer}${createTerminalBuffer(workspace, nextRunPlan)}`,
         updatedAt: Date.now()
       }
 
       const next = replaceTerminal(nextSession)
+      emitOutput({ sessionId, chunk: createTerminalBuffer(workspace, nextRunPlan) })
 
       if (!isLongRunningRunPlan(nextRunPlan)) {
         scheduleExit(next.id, 0, 10)
