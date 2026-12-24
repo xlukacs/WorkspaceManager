@@ -78,13 +78,6 @@ function AppContent() {
 
   useEffect(() => {
     if (!hasBridge) return
-    void bootstrap().catch((error) => {
-      setBootError(error instanceof Error ? error : new Error(String(error)))
-    })
-  }, [bootstrap, hasBridge])
-
-  useEffect(() => {
-    if (!hasBridge) return
     const unsubscribeAppChanged = window.workspaceApi.system.subscribeAppChanged?.(({ sessionId }) => {
       void bootstrap().then(() => { if (sessionId) useAppStore.getState().setActiveTerminal(sessionId) }).catch((error) => useAppStore.setState({ lastActionError: String(error) }))
     })
@@ -108,6 +101,14 @@ function AppContent() {
       unsubscribeScanError()
     }
   }, [bootstrap, handleTerminalExit, handleTerminalOutput, handleWorkspaceUpdate, hasBridge])
+
+  // After the subscriptions above, so nothing printed in between is missed.
+  useEffect(() => {
+    if (!hasBridge) return
+    void bootstrap().catch((error) => {
+      setBootError(error instanceof Error ? error : new Error(String(error)))
+    })
+  }, [bootstrap, hasBridge])
 
   if (bootError) throw bootError
 

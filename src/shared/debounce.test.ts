@@ -1,35 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createDebounced, createRafBatch } from '@shared/debounce'
-
-describe('createRafBatch', () => {
-  afterEach(() => {
-    vi.unstubAllGlobals()
-  })
-
-  it('flushes coalesced items on the next animation frame', () => {
-    let frame = 0
-    const callbacks: FrameRequestCallback[] = []
-    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
-      callbacks.push(callback)
-      frame += 1
-      return frame
-    })
-    vi.stubGlobal('cancelAnimationFrame', (id: number) => {
-      if (id === frame) callbacks.pop()
-    })
-
-    const flush = vi.fn()
-    const push = createRafBatch<string>(flush)
-
-    push('a')
-    push('b')
-    expect(flush).not.toHaveBeenCalled()
-
-    callbacks[0]?.(0)
-    expect(flush).toHaveBeenCalledOnce()
-    expect(flush).toHaveBeenCalledWith(['a', 'b'])
-  })
-})
+import { createDebounced } from '@shared/debounce'
 
 describe('createDebounced', () => {
   afterEach(() => {

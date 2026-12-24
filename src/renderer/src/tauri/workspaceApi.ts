@@ -18,17 +18,21 @@ function call<T>(channel: string, ...args: unknown[]): Promise<T> {
   return tauri().core.invoke('ipc', { channel, args }) as Promise<T>
 }
 
+/** Subscriptions on their way to the backend, which only then sends their events. */
+const registering = new Set<Promise<void>>()
+
 /** Subscribe to a Tauri event, cancelling cleanly even if it is unsubscribed before listen resolves. */
 function subscribe<T>(event: string, callback: (payload: T) => void) {
   let unlisten: (() => void) | undefined
   let disposed = false
-  void tauri().event.listen(event, (received) => callback(received.payload as T)).then((stop) => {
+  const registration = tauri().event.listen(event, (received) => callback(received.payload as T)).then((stop) => {
     if (disposed) stop()
     else unlisten = stop
   }).catch((error) => {
     // A failed registration would leave the UI without updates.
     console.error(`Could not subscribe to ${event}:`, error)
-  })
+  }).finally(() => registering.delete(registration))
+  registering.add(registration)
   return () => {
     disposed = true
     unlisten?.()
@@ -96,7 +100,12 @@ const api: WorkspaceApi = {
   },
   terminals: {
     list: () => call('terminals.list'),
-    restore: () => call('terminals.restore'),
+    // Listen first: output printed between the snapshot and the first event
+    // would otherwise be missing from the console.
+    restore: async () => {
+      await Promise.all(registering)
+      return call('terminals.restore')
+    },
     write: (sessionId, data) => call('terminals.write', sessionId, data),
     resize: (sessionId, cols, rows) => call('terminals.resize', sessionId, cols, rows),
     stop: (sessionId) => call('terminals.stop', sessionId),

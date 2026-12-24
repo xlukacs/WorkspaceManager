@@ -3,6 +3,7 @@
 // + rename), terminal scrollback is debounced, and a legacy v11 profile is
 // migrated once so existing users keep their workspaces.
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -444,6 +445,8 @@ pub struct Store {
     timer_running: Arc<AtomicBool>,
     /// Serializes file writes so an older snapshot cannot land after a newer one.
     save_lock: Arc<Mutex<()>>,
+    /// Runs in progress, from before their pty exists until their last step ended.
+    active_runs: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Store {
@@ -475,6 +478,7 @@ impl Store {
                                 generation: Arc::new(AtomicU64::new(0)),
                                 timer_running: Arc::new(AtomicBool::new(false)),
                                 save_lock: Arc::new(Mutex::new(())),
+                                active_runs: Arc::default(),
                             });
                         }
                         let version = parsed.get("version").and_then(Value::as_u64).unwrap_or(0);
@@ -504,6 +508,7 @@ impl Store {
             generation: Arc::new(AtomicU64::new(0)),
             timer_running: Arc::new(AtomicBool::new(false)),
             save_lock: Arc::new(Mutex::new(())),
+            active_runs: Arc::default(),
         })
     }
 
@@ -515,6 +520,7 @@ impl Store {
             generation: Arc::new(AtomicU64::new(0)),
             timer_running: Arc::new(AtomicBool::new(false)),
             save_lock: Arc::new(Mutex::new(())),
+            active_runs: Arc::default(),
         }
     }
 
@@ -527,7 +533,24 @@ impl Store {
     }
 
     pub fn array(&self, key: &str) -> Vec<Value> {
-        self.get(key).as_array().cloned().unwrap_or_default()
+        self.read(key, <[Value]>::to_vec)
+    }
+
+    /// Look at a list in place. `view` runs under the store lock, so it must be
+    /// quick and must not call the store again.
+    pub fn read<T>(&self, key: &str, view: impl FnOnce(&[Value]) -> T) -> T {
+        let state = self.state.lock().unwrap();
+        view(state.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default())
+    }
+
+    /// One array entry by id, without copying its neighbours.
+    pub fn entry(&self, key: &str, id: &str) -> Option<Value> {
+        self.read(key, |entries| entries.iter().find(|entry| entry.get("id").and_then(Value::as_str) == Some(id)).cloned())
+    }
+
+    /// Console sessions without their scrollback, which is up to 160 KB each.
+    pub fn sessions(&self, include: impl Fn(&Value) -> bool) -> Vec<Value> {
+        self.read("terminals", |sessions| sessions.iter().filter(|session| include(session)).map(without_buffer).collect())
     }
 
     /// Settings with the preferred shell checked against what this machine has.
@@ -567,9 +590,13 @@ impl Store {
     }
 
     fn normalize_ui_state(&self, ui: Value) -> Value {
-        let groups = self.array("groups");
-        let workspaces = self.array("workspaces");
-        let group_ids: Vec<String> = groups.iter().filter_map(|group| group.get("id").and_then(Value::as_str).map(str::to_string)).collect();
+        let group_ids: Vec<String> = self.read("groups", |groups| groups.iter().filter_map(|group| group.get("id").and_then(Value::as_str).map(str::to_string)).collect());
+        // Runs on every navigation click: copy only the fields it needs.
+        let workspaces: Vec<Value> = self.read("workspaces", |workspaces| workspaces.iter().map(|workspace| {
+            let trees: Vec<Value> = workspace.get("gitWorktrees").and_then(Value::as_array).map(|trees| trees.iter()
+                .map(|tree| json!({ "path": tree.get("path"), "isMain": tree.get("isMain"), "isMissing": tree.get("isMissing") })).collect()).unwrap_or_default();
+            json!({ "id": workspace.get("id"), "groupId": workspace.get("groupId"), "rootPath": workspace.get("rootPath"), "gitWorktrees": trees })
+        }).collect());
         let mut ui = normalize_ui(Some(&ui));
         let selected = ui.get("selectedWorkspaceId").and_then(Value::as_str)
             .filter(|id| workspaces.iter().any(|workspace| workspace.get("id").and_then(Value::as_str) == Some(id)))
@@ -585,20 +612,17 @@ impl Store {
         for workspace in &workspaces {
             let id = workspace.get("id").and_then(Value::as_str).unwrap_or_default();
             let root = workspace.get("rootPath").and_then(Value::as_str).unwrap_or_default();
-            let mut options: Vec<String> = workspace.get("gitWorktrees").and_then(Value::as_array).cloned().unwrap_or_default()
-                .into_iter()
-                .filter(|tree| !tree.get("isMissing").and_then(Value::as_bool).unwrap_or(false))
-                .filter_map(|tree| tree.get("path").and_then(Value::as_str).map(str::to_string))
-                .filter(|path| Path::new(path).exists())
-                .collect();
-            let main = workspace.get("gitWorktrees").and_then(Value::as_array).and_then(|trees| trees.iter().find(|tree| tree.get("isMain").and_then(Value::as_bool).unwrap_or(false))).and_then(|tree| tree.get("path")).and_then(Value::as_str).map(str::to_string);
-            if !options.iter().any(|path| path == root) {
-                options.push(root.to_string());
-            }
+            let trees = workspace.get("gitWorktrees").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            let flag = |tree: &Value, key: &str| tree.get(key).and_then(Value::as_bool).unwrap_or(false);
+            let path_of = |tree: &Value| tree.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
+            // Asks the disk about one candidate at a time instead of every checkout.
+            let on_disk = |tree: &&Value| !flag(tree, "isMissing") && Path::new(&path_of(tree)).exists();
+            let available = |path: &String| path == root || trees.iter().find(|tree| path_of(tree) == *path).is_some_and(|tree| on_disk(&tree));
             let saved = ui.get("selectedWorktreeByWorkspace").and_then(|map| map.get(id)).and_then(Value::as_str).map(str::to_string);
-            let chosen = saved.filter(|path| options.iter().any(|option| option == path))
-                .or(main.filter(|path| options.iter().any(|option| option == path)))
-                .or_else(|| options.first().cloned())
+            let main = trees.iter().find(|tree| flag(tree, "isMain")).map(path_of);
+            let chosen = saved.filter(available)
+                .or_else(|| main.filter(available))
+                .or_else(|| trees.iter().find(on_disk).map(path_of))
                 .unwrap_or_else(|| root.to_string());
             worktrees.insert(id.to_string(), Value::String(chosen));
         }
@@ -634,8 +658,9 @@ impl Store {
     /// Atomic write: a temp file next to the store, then rename over it.
     pub fn save(&self) {
         let _guard = self.save_lock.lock().unwrap();
-        let state = self.state.lock().unwrap().clone();
-        if let Err(error) = write_state(&self.path, &state) {
+        // Serialize in place: a copy first would double the scrollback in memory.
+        let raw = serde_json::to_vec_pretty(&*self.state.lock().unwrap()).map_err(|error| error.to_string());
+        if let Err(error) = raw.and_then(|raw| write_state(&self.path, &raw)) {
             eprintln!("[store] could not persist {}: {error}", self.path.display());
         }
     }
@@ -659,18 +684,53 @@ impl Store {
         });
     }
 
-    /// Append console output in place, without cloning the whole buffer.
-    pub fn append_output(&self, id: &str, chunk: &str) {
+    pub fn begin_run(&self, token: &str) {
+        self.active_runs.lock().unwrap().insert(token.to_string());
+    }
+
+    pub fn end_run(&self, token: &str) {
+        self.active_runs.lock().unwrap().remove(token);
+    }
+
+    /// Mark consoles stopped whose run did not survive, e.g. after a restart of
+    /// the app. The UI also reloads while consoles run: those keep their status.
+    pub fn stop_orphaned_sessions(&self) {
+        let is_orphan = |entry: &Value| {
+            entry.get("status").and_then(Value::as_str) == Some("running")
+                && !entry.get("runToken").and_then(Value::as_str).is_some_and(|token| self.active_runs.lock().unwrap().contains(token))
+        };
+        for session in self.sessions(is_orphan) {
+            let id = session.get("id").and_then(Value::as_str).unwrap_or_default();
+            // Checked again: the console may have ended or restarted since.
+            self.update_session(id, |entry| {
+                if is_orphan(entry) {
+                    entry["status"] = json!("stopped");
+                }
+            });
+        }
+    }
+
+    /// Append console output in place, without cloning the whole buffer. Returns
+    /// the position in the console's whole output, in UTF-16 units like the UI's
+    /// strings, so the UI can line chunks up with a copy of the buffer.
+    pub fn append_output(&self, id: &str, chunk: &str) -> Option<u64> {
         let updated_at = crate::ipc::now_ms() as u64;
         let mut state = self.state.lock().unwrap();
-        let Some(entry) = state.get_mut("terminals").and_then(Value::as_array_mut).and_then(|entries| entries.iter_mut().find(|entry| entry.get("id").and_then(Value::as_str) == Some(id))) else {
-            return;
-        };
-        let previous = entry.get("buffer").and_then(Value::as_str).unwrap_or_default().to_string();
-        entry["buffer"] = json!(crate::buffer::append_terminal_buffer(previous, chunk));
+        let entry = state.get_mut("terminals").and_then(Value::as_array_mut).and_then(|entries| entries.iter_mut().find(|entry| entry.get("id").and_then(Value::as_str) == Some(id)))?;
+        if !entry.get("buffer").is_some_and(Value::is_string) {
+            entry["buffer"] = json!("");
+        }
+        let mut end = entry.get("outputEnd").and_then(Value::as_u64).unwrap_or(0);
+        if let Some(Value::String(buffer)) = entry.get_mut("buffer") {
+            if crate::buffer::append_terminal_buffer(buffer, chunk) {
+                end += chunk.encode_utf16().count() as u64;
+            }
+        }
+        entry["outputEnd"] = json!(end);
         entry["updatedAt"] = json!(updated_at);
         drop(state);
         self.schedule_save(TERMINAL_PERSIST_WAIT_MS);
+        Some(end)
     }
 
     /// Save any pending terminal buffer before quitting.
@@ -680,12 +740,21 @@ impl Store {
 
     /// Mutate one array entry that has `"id": id`, returning the new entry.
     pub fn update_entry(&self, key: &str, id: &str, update: impl FnOnce(&mut Value)) -> Option<Value> {
+        self.update_with(key, id, update, Value::clone)
+    }
+
+    /// Mutate one console session, returning it without its scrollback.
+    pub fn update_session(&self, id: &str, update: impl FnOnce(&mut Value)) -> Option<Value> {
+        self.update_with("terminals", id, update, without_buffer)
+    }
+
+    fn update_with(&self, key: &str, id: &str, update: impl FnOnce(&mut Value), copy: impl FnOnce(&Value) -> Value) -> Option<Value> {
         let updated = {
             let mut state = self.state.lock().unwrap();
             let entries = state.get_mut(key)?.as_array_mut()?;
             let entry = entries.iter_mut().find(|entry| entry.get("id").and_then(Value::as_str) == Some(id))?;
             update(entry);
-            entry.clone()
+            copy(entry)
         };
         self.save_after(key);
         Some(updated)
@@ -715,11 +784,17 @@ impl Store {
     }
 }
 
-fn write_state(path: &Path, state: &Value) -> Result<(), String> {
+/// The renderer keeps the scrollback itself once it has it, so replies that only
+/// report a status change leave the text out.
+fn without_buffer(session: &Value) -> Value {
+    let Some(fields) = session.as_object() else { return session.clone() };
+    Value::Object(fields.iter().map(|(key, value)| (key.clone(), if key == "buffer" { json!("") } else { value.clone() })).collect())
+}
+
+fn write_state(path: &Path, raw: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    let raw = serde_json::to_string_pretty(state).map_err(|error| error.to_string())?;
     let temporary = path.with_extension(format!("json.tmp-{}-{}", std::process::id(), temporary_counter()));
     fs::write(&temporary, raw).map_err(|error| error.to_string())?;
     #[cfg(unix)]
@@ -912,6 +987,17 @@ mod tests {
             let workspace = workspaces[0].clone();
             move || { crate::commands::list_commands(&workspace); }
         }));
+        // A dev server's line landing in the console with the most scrollback.
+        let fullest = store
+            .array("terminals")
+            .iter()
+            .max_by_key(|entry| entry["buffer"].as_str().map_or(0, str::len))
+            .and_then(|entry| entry["id"].as_str().map(str::to_string));
+        if let Some(id) = fullest {
+            let line = "[vite] hmr update /src/App.tsx, /src/components/Panel.tsx (x12)\r\n";
+            let store = store.clone();
+            timing("append_output", Box::new(move || { store.append_output(&id, line); }));
+        }
         timing("commands.list (all)", Box::new(move || {
             for workspace in &workspaces {
                 crate::commands::list_commands(workspace);
@@ -940,6 +1026,35 @@ mod tests {
         assert!(saved["groups"].is_array());
         assert_eq!(saved["version"], json!(STORE_VERSION));
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn output_reports_its_position_in_utf16_units() {
+        let (store, _path) = temp_store(None);
+        store.set("terminals", json!([{ "id": "t1", "buffer": "" }]));
+        assert_eq!(store.append_output("t1", "é😀"), Some(3));
+        assert_eq!(store.append_output("t1", ".xterm-dom-renderer-owner-1"), Some(3));
+        assert_eq!(store.append_output("t1", "ab"), Some(5));
+        let saved = store.entry("terminals", "t1").unwrap();
+        assert_eq!((&saved["buffer"], &saved["outputEnd"]), (&json!("é😀ab"), &json!(5)));
+        assert_eq!(store.append_output("gone", "x"), None);
+    }
+
+    #[test]
+    fn only_consoles_without_a_run_are_stopped() {
+        let (store, _path) = temp_store(None);
+        store.set("terminals", json!([
+            { "id": "live", "status": "running", "runToken": "run-1" },
+            { "id": "lost", "status": "running", "runToken": "run-0" },
+            { "id": "done", "status": "exited", "runToken": "run-2" }
+        ]));
+        store.begin_run("run-1");
+        store.stop_orphaned_sessions();
+        let status = |id: &str| store.entry("terminals", id).unwrap()["status"].clone();
+        assert_eq!([status("live"), status("lost"), status("done")], [json!("running"), json!("stopped"), json!("exited")]);
+        store.end_run("run-1");
+        store.stop_orphaned_sessions();
+        assert_eq!(status("live"), json!("stopped"));
     }
 
     #[test]

@@ -5,11 +5,11 @@ import type { FitAddon } from '@xterm/addon-fit'
 import type { SearchAddon, ISearchResultChangeEvent } from '@xterm/addon-search'
 import type { WebglAddon } from '@xterm/addon-webgl'
 import { ChevronDown, ChevronUp, X } from 'lucide-react'
-import { containsDomRendererLeak, appendTerminalBuffer, diffTerminalBuffer, sanitizeTerminalBuffer } from '@shared/terminalBuffer'
+import { containsDomRendererLeak } from '@shared/terminalBuffer'
 import { createDebounced } from '@shared/debounce'
 import { useAppStore } from '@renderer/store/useAppStore'
 import { fitXtermSafely } from '@renderer/components/xtermFit'
-import { syncConsoleBuffer, writeTerminal } from '@renderer/components/xtermSync'
+import { attachConsoleView, createPacedWriter, readConsoleOutput } from '@renderer/store/consoleOutput'
 
 export interface XTerminalHandle {
   copy: () => void
@@ -30,35 +30,40 @@ const searchOptions = {
   }
 }
 
-async function attachGpuRenderer(terminal: Terminal): Promise<WebglAddon | undefined> {
-  // The GPU renderer paints large consoles far faster (WebPanel: ~625 -> ~233 ms
-  // per switch). It falls back to the DOM renderer if WebGL is unavailable.
-  try {
-    const { WebglAddon } = await import('@xterm/addon-webgl')
-    const webglAddon = new WebglAddon()
-    terminal.loadAddon(webglAddon)
-    return webglAddon
-  } catch {
-    return undefined
-  }
-}
-
 /**
- * Attach the GPU renderer once, and again after a lost context (browsers cap
- * live contexts, so a hidden console can lose its own).
+ * Attach the GPU renderer to the console on screen, and again after a lost
+ * context. It paints large consoles far faster (WebPanel: ~625 -> ~233 ms per
+ * switch) and falls back to the DOM renderer if WebGL is unavailable.
  */
 async function ensureGpuRenderer(entry: CachedConsole) {
   if (entry.renderer) return
-  const addon = await attachGpuRenderer(entry.terminal)
-  if (!addon) return
-  entry.renderer = addon
-  addon.onContextLoss(() => {
-    addon.dispose()
-    if (entry.renderer === addon) entry.renderer = undefined
-  })
+  try {
+    const { WebglAddon } = await import('@xterm/addon-webgl')
+    // The console may have been hidden, closed or upgraded while this loaded.
+    if (entry.renderer || !entry.mounted) return
+    const addon = new WebglAddon()
+    entry.terminal.loadAddon(addon)
+    entry.renderer = addon
+    addon.onContextLoss(() => {
+      addon.dispose()
+      if (entry.renderer === addon) entry.renderer = undefined
+    })
+  } catch {
+    return
+  }
+  releaseIdleGpuRenderers()
 }
 
-
+/** Each GPU renderer holds a context, canvas and glyph atlas; hidden consoles don't need one. */
+function releaseIdleGpuRenderers() {
+  const idle = [...consoleCache.values()]
+    .filter((entry) => entry.renderer && !entry.mounted)
+    .sort((left, right) => right.lastUsed - left.lastUsed)
+  for (const entry of idle.slice(MAX_IDLE_GPU_RENDERERS)) {
+    entry.renderer?.dispose()
+    entry.renderer = undefined
+  }
+}
 
 function setXtermInputLocked(terminal: Terminal | null | undefined, locked: boolean) {
   if (!terminal) return
@@ -84,7 +89,6 @@ interface CachedConsole {
   search: SearchAddon
   renderer?: WebglAddon
   sendSize: () => void
-  lastBuffer: string
   lastUsed: number
   /** Attached to the window: never evicted. */
   mounted: boolean
@@ -94,27 +98,12 @@ interface CachedConsole {
     copyText?: (value: string, source: 'Console' | 'Selection') => Promise<void>
     searchResult?: (event: ISearchResultChangeEvent) => void
   }
-  /** Output is written even while hidden, so returning needs no replay. */
-  receiveOutput: (chunk: string) => void
-  /** Catch up with the persisted buffer after missed events or a truncation. */
-  syncFromStore: (buffer: string) => void
-}
-
-/** One output listener feeds every cached console, hidden or not. */
-let cachedOutputSubscription: (() => void) | undefined
-
-function ensureCachedOutputFeed() {
-  if (cachedOutputSubscription || typeof window.workspaceApi === 'undefined') return
-  cachedOutputSubscription = window.workspaceApi.terminals.subscribeOutput((event) => {
-    for (const entry of consoleCache.values()) {
-      if (entry.sessionId === event.sessionId) entry.receiveOutput(event.chunk)
-    }
-  })
 }
 
 const consoleCache = new Map<string, CachedConsole>()
 const consoleCreations = new Map<string, Promise<CachedConsole>>()
-const MAX_CACHED_CONSOLES = 12
+const MAX_CACHED_CONSOLES = 6
+const MAX_IDLE_GPU_RENDERERS = 2
 
 function disposeConsole(entry: CachedConsole) {
   for (const disposable of entry.disposables) disposable.dispose()
@@ -207,9 +196,30 @@ async function buildConsole(sessionId: string): Promise<CachedConsole> {
     }
   })
 
-  terminal.write(sanitizeTerminalBuffer(useAppStore.getState().terminals.find((item) => item.id === sessionId)?.buffer ?? ''))
+  // Replay the history, then follow the live output, even while hidden: both
+  // happen in this tick, so nothing is missed or written twice.
+  terminal.write(readConsoleOutput(sessionId))
+  const output = createPacedWriter((text) => terminal.write(text))
+  disposables.push({ dispose: output.discard }, {
+    dispose: attachConsoleView(sessionId, {
+      append: output.write,
+      replace: (text) => {
+        output.discard()
+        terminal.reset()
+        terminal.write(text)
+      },
+      dispose: () => {
+        const entry = consoleCache.get(sessionId)
+        if (!entry) return
+        consoleCache.delete(sessionId)
+        // Let React unmount the console before its terminal goes away.
+        setTimeout(() => disposeConsole(entry), 0)
+      }
+    })
+  })
   disposables.push(terminal.onData((data) => {
     if (containsDomRendererLeak(data)) return
+    output.noteInput()
     void window.workspaceApi.terminals.write(sessionId, data)
   }))
   terminal.attachCustomKeyEventHandler((event) => {
@@ -252,19 +262,10 @@ async function buildConsole(sessionId: string): Promise<CachedConsole> {
     search,
     renderer: undefined,
     sendSize,
-    lastBuffer: sanitizeTerminalBuffer(useAppStore.getState().terminals.find((item) => item.id === sessionId)?.buffer ?? ''),
     lastUsed: Date.now(),
     mounted: false,
     disposables,
-    handlers,
-    receiveOutput(chunk: string) {
-      if (containsDomRendererLeak(chunk)) return
-      entry.lastBuffer = appendTerminalBuffer(entry.lastBuffer, chunk)
-      writeTerminal(entry.terminal, chunk, false)
-    },
-    syncFromStore(buffer: string) {
-      entry.lastBuffer = syncConsoleBuffer(entry.terminal, entry.lastBuffer, buffer)
-    }
+    handlers
   }
   return entry
 }
@@ -280,7 +281,6 @@ function createOrReuseConsole(sessionId: string): Promise<CachedConsole> {
   }
   const pending = consoleCreations.get(sessionId)
   if (pending) return pending
-  ensureCachedOutputFeed()
   const creation = buildConsole(sessionId).then((entry) => {
     consoleCache.set(sessionId, entry)
     while (consoleCache.size > MAX_CACHED_CONSOLES) {
@@ -311,7 +311,6 @@ export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; s
   ref
 ) {
   const consoleFullscreen = useAppStore((state) => state.consoleFullscreen)
-  const sessionBuffer = useAppStore((state) => state.terminals.find((item) => item.id === sessionId)?.buffer ?? '')
   const containerRef = useRef<HTMLDivElement | null>(null)
   const terminalRef = useRef<Terminal | null>(null)
   const suspendInputRef = useRef(suspendInput)
@@ -321,7 +320,6 @@ export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; s
   const searchRef = useRef<SearchAddon | null>(null)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const activeEntryRef = useRef<CachedConsole | null>(null)
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchTerm, setSearchTerm] = useState('')
   const [searchResult, setSearchResult] = useState<ISearchResultChangeEvent>({ resultIndex: 0, resultCount: 0 })
@@ -407,7 +405,6 @@ export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; s
       entry = created
       entry.lastUsed = Date.now()
       entry.mounted = true
-      activeEntryRef.current = entry
       if (entry.element.parentElement !== container) container.append(entry.element)
       entry.element.style.display = ''
       terminalRef.current = entry.terminal
@@ -415,8 +412,6 @@ export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; s
       searchRef.current = entry.search
       entry.handlers.copyText = copyText
       entry.handlers.searchResult = setSearchResult
-      // Catch up on anything the hidden feed missed.
-      entry.syncFromStore(useAppStore.getState().terminals.find((item) => item.id === sessionId)?.buffer ?? '')
       setXtermInputLocked(entry.terminal, suspendInputRef.current)
       void ensureGpuRenderer(entry)
 
@@ -465,7 +460,6 @@ export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; s
         entry.lastUsed = Date.now()
         entry.mounted = false
         entry.element.style.display = 'none'
-        if (activeEntryRef.current === entry) activeEntryRef.current = null
         if (terminalRef.current === entry.terminal) {
           terminalRef.current = null
           fitRef.current = null
@@ -524,10 +518,6 @@ export const XTerminal = memo(forwardRef<XTerminalHandle, { sessionId: string; s
     }
     addon.findNext(searchTerm, { ...searchOptions, incremental: true })
   }, [searchTerm])
-
-  useEffect(() => {
-    activeEntryRef.current?.syncFromStore(sessionBuffer)
-  }, [sessionBuffer])
 
   useEffect(() => {
     const fitAddon = fitRef.current

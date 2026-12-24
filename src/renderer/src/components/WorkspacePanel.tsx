@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronDown,
   Copy,
@@ -22,6 +22,7 @@ import { WorktreesDialog } from '@renderer/components/WorktreesDialog'
 import { CommandPanel } from '@renderer/components/CommandPanel'
 import { DockerPanel } from '@renderer/components/DockerPanel'
 import { TerminalDock } from '@renderer/components/TerminalDock'
+import { readConsoleOutput } from '@renderer/store/consoleOutput'
 import { useAppStore } from '@renderer/store/useAppStore'
 
 const iconProps = { strokeWidth: 1.75, 'aria-hidden': true as const }
@@ -126,15 +127,18 @@ function useRunningWorkspaceEndpoints(workspaceId: string) {
 
   useEffect(() => {
     if (!runningKey) {
-      setEndpoints([])
+      setEndpoints((current) => (current.length === 0 ? current : []))
       return
     }
 
     const scan = () => {
       const sources = useAppStore.getState().terminals
         .filter((session) => session.workspaceId === workspaceId && session.status === 'running')
-        .flatMap((session) => [session.shellLine, session.buffer.slice(-8_000)])
-      setEndpoints(extractWorkspaceEndpoints(sources))
+        .flatMap((session) => [session.shellLine, readConsoleOutput(session.id).slice(-8_000)])
+      const next = extractWorkspaceEndpoints(sources)
+      // Keep the same array when nothing changed, so the 3 s poll renders nothing.
+      setEndpoints((current) =>
+        current.length === next.length && current.every((endpoint, index) => endpoint.key === next[index]!.key) ? current : next)
     }
 
     scan()
@@ -162,7 +166,7 @@ function normalizeCustomEndpoint(rawValue: string): PinnedEndpoint | null {
   }
 }
 
-function LinksPanel({ workspace }: { workspace: WorkspaceRecord }) {
+const LinksPanel = memo(function LinksPanel({ workspace }: { workspace: WorkspaceRecord }) {
   const saveLink = useAppStore((state) => state.saveLink)
   const deleteLink = useAppStore((state) => state.deleteLink)
   const [label, setLabel] = useState('')
@@ -222,9 +226,9 @@ function LinksPanel({ workspace }: { workspace: WorkspaceRecord }) {
       </form>
     </div>
   )
-}
+})
 
-export function WorkspacePanel({ workspace }: { workspace: WorkspaceRecord }) {
+export const WorkspacePanel = memo(function WorkspacePanel({ workspace }: { workspace: WorkspaceRecord }) {
   const runCustomAction = useAppStore((state) => state.runCustomAction)
   const saveRunConfiguration = useAppStore((state) => state.saveRunConfiguration)
   const savePinnedEndpoints = useAppStore((state) => state.savePinnedEndpoints)
@@ -817,4 +821,4 @@ export function WorkspacePanel({ workspace }: { workspace: WorkspaceRecord }) {
       )}
     </main>
   )
-}
+})

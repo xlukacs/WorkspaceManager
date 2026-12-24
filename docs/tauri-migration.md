@@ -88,8 +88,10 @@ An ignored Rust benchmark records the backend numbers:
   machine to verify.
 - **Event subscription race** - Tauri's `listen` is async, so events emitted in
   the few milliseconds before registration completes can be missed (Electron's
-  `ipcRenderer.on` was synchronous). A failed registration is logged now, but
-  missed events are only recovered by the next store read.
+  `ipcRenderer.on` was synchronous). A failed registration is logged now.
+  Console output is not affected: the UI listens before it reads the stored
+  scrollback, and positions in the output line the two up. Other missed events
+  are only recovered by the next store read.
 - **Webviews** - WebGL/xterm fidelity was only exercised on WebKitGTK.
 - **Signing, notarization and auto-update** are not implemented.
 

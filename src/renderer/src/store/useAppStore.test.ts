@@ -4,6 +4,7 @@ import legacyState from '@shared/fixtures/store-v11.json'
 import type { PersistedState } from '@shared/persistedState'
 import { decodeWorkspaceState } from '@shared/workspaceModel'
 import { defaultUiState } from '@shared/navigation'
+import { readConsoleOutput } from './consoleOutput'
 import { useAppStore } from './useAppStore'
 
 const initialState = useAppStore.getState()
@@ -96,6 +97,61 @@ describe('workspace store vocabulary', () => {
     useAppStore.setState(initialState, true)
     await useAppStore.getState().bootstrap()
     expect(useAppStore.getState()).toMatchObject({ selectedWorkspaceId: 'second', sidebarCollapsed: true, collapsedGroupIds: ['active', 'backend'], consoleTabFilter: 'all' })
+  })
+
+  it('keeps console output out of the store, so printing never re-renders the app', () => {
+    const session = { ...fixture.terminals[0]!, id: 'chatty', buffer: '' }
+    useAppStore.setState({ terminals: [session] })
+    const before = useAppStore.getState()
+    useAppStore.getState().handleTerminalOutput({ sessionId: 'chatty', chunk: 'ready\n' })
+    expect(useAppStore.getState()).toBe(before)
+    expect(readConsoleOutput('chatty')).toBe('ready\n')
+    useAppStore.setState({ terminals: [] })
+    expect(readConsoleOutput('chatty')).toBe('')
+  })
+
+  it('keeps live output when a reply carries an older copy of the session', async () => {
+    const session = { ...fixture.terminals[0]!, id: 'pinned', buffer: 'history\n' }
+    Object.defineProperty(window, 'workspaceApi', { configurable: true, value: {
+      terminals: { togglePin: vi.fn(async () => ({ ...session, pinned: true, buffer: '' })), clear: vi.fn(async () => ({ ...session, buffer: '' })) }
+    } })
+    useAppStore.setState({ terminals: [] })
+    useAppStore.getState().handleTerminalOutput({ sessionId: 'pinned', chunk: 'live\n' })
+    await useAppStore.getState().togglePinTerminal('pinned')
+    expect(useAppStore.getState().terminals[0]).toMatchObject({ pinned: true })
+    expect(readConsoleOutput('pinned')).toBe('live\n')
+    await useAppStore.getState().clearTerminal('pinned')
+    expect(readConsoleOutput('pinned')).toBe('')
+  })
+
+  it('does not revive a run that ended before the reply that started it', async () => {
+    const session = { ...fixture.terminals[0]!, id: 'quick', buffer: '', status: 'running' as const, exitCode: null, runToken: 'run-1' }
+    let reply = session
+    Object.defineProperty(window, 'workspaceApi', { configurable: true, value: { terminals: { togglePin: vi.fn(async () => reply) } } })
+    useAppStore.setState({ terminals: [{ ...session, status: 'stopped' }] })
+    useAppStore.getState().handleTerminalExit({ sessionId: 'quick', exitCode: 1, runToken: 'run-1' })
+    await useAppStore.getState().togglePinTerminal('quick')
+    expect(useAppStore.getState().terminals[0]).toMatchObject({ status: 'failed', exitCode: 1 })
+    reply = { ...session, runToken: 'run-2' }
+    await useAppStore.getState().togglePinTerminal('quick')
+    expect(useAppStore.getState().terminals[0]).toMatchObject({ status: 'running' })
+  })
+
+  it('drops a command list that was requested before a rescan', async () => {
+    const replies: Array<(value: unknown) => void> = []
+    Object.defineProperty(window, 'workspaceApi', { configurable: true, value: {
+      commands: { list: vi.fn(() => new Promise((resolve) => replies.push(resolve))) },
+      docker: { list: vi.fn(async () => ({ workspaceId: workspace.id, commands: [] })) }
+    } })
+    useAppStore.setState({ workspaces: [workspace], commandLists: {}, dockerLists: {} })
+    const first = useAppStore.getState().setSelectedWorkspace(workspace.id)
+    useAppStore.setState({ selectedWorkspaceId: null })
+    const refresh = useAppStore.getState().handleWorkspaceUpdate(workspace)
+    const fresh = { workspaceId: workspace.id, groups: [] }
+    replies[1]!(fresh)
+    replies[0]!({ workspaceId: workspace.id, groups: [], stale: true })
+    await Promise.all([first, refresh])
+    expect(useAppStore.getState().commandLists[workspace.id]).toBe(fresh)
   })
 
   it('ungroups the workspaces of a deleted group', async () => {

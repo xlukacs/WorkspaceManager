@@ -16,9 +16,11 @@ pub struct Backend {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct TerminalOutput {
-    session_id: String,
-    chunk: String,
+struct TerminalOutput<'a> {
+    session_id: &'a str,
+    chunk: &'a str,
+    /// Where the chunk ends in the console's whole output (see append_output).
+    end: Option<u64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -26,6 +28,8 @@ struct TerminalOutput {
 struct TerminalExit {
     session_id: String,
     exit_code: i32,
+    /// The run that ended, so a reply sent earlier cannot revive it in the UI.
+    run_token: String,
 }
 
 fn platform() -> &'static str {
@@ -37,24 +41,21 @@ fn platform() -> &'static str {
 }
 
 pub(crate) fn terminal_sessions(store: &Store) -> Vec<Value> {
-    store.array("terminals")
+    store.sessions(|_| true)
 }
 
 fn workspace_sessions(store: &Store, workspace_id: &str) -> Vec<Value> {
-    store
-        .array("terminals")
-        .into_iter()
-        .filter(|session| session.get("workspaceId").and_then(Value::as_str) == Some(workspace_id))
-        .collect()
+    store.sessions(|session| session.get("workspaceId").and_then(Value::as_str) == Some(workspace_id))
 }
 
 pub(crate) fn group_workspace_ids(store: &Store, group_id: &str) -> Vec<String> {
-    store
-        .array("workspaces")
-        .into_iter()
-        .filter(|workspace| workspace.get("groupId").and_then(Value::as_str) == Some(group_id))
-        .filter_map(|workspace| workspace.get("id").and_then(Value::as_str).map(str::to_string))
-        .collect()
+    store.read("workspaces", |workspaces| {
+        workspaces
+            .iter()
+            .filter(|workspace| workspace.get("groupId").and_then(Value::as_str) == Some(group_id))
+            .filter_map(|workspace| workspace.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect()
+    })
 }
 
 fn is_running(session: &Value) -> bool {
@@ -68,7 +69,7 @@ pub(crate) fn pause_workspace(backend: &Backend, workspace_id: &str) -> Vec<Valu
         if backend.pty.is_live(&id) {
             let _ = backend.pty.kill(&id);
         }
-        let _ = backend.store.update_entry("terminals", &id, |entry| {
+        let _ = backend.store.update_session(&id, |entry| {
             entry["workspacePaused"] = json!(true);
             entry["status"] = json!("stopped");
         });
@@ -86,8 +87,8 @@ pub(crate) fn resume_workspace(app: &AppHandle, backend: &Backend, workspace_id:
         let id = session.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
         match start_terminal(app, backend, &id) {
             Ok(restarted) => {
-                let _ = backend.store.update_entry("terminals", &id, |entry| entry["workspacePaused"] = json!(false));
-                sessions.push(restarted);
+                let resumed = backend.store.update_session(&id, |entry| entry["workspacePaused"] = json!(false));
+                sessions.push(resumed.unwrap_or(restarted));
             }
             Err(error) => warnings.push(format!("{}: {error}", session.get("title").and_then(Value::as_str).unwrap_or(&id))),
         }
@@ -131,7 +132,7 @@ pub(crate) fn forget_removed_worktrees(store: &Store, backend: &Backend, keep_wo
     if removed.is_empty() {
         return;
     }
-    for session in store.array("terminals") {
+    for session in store.sessions(|_| true) {
         let uses_removed = ["worktreePath", "cwd"]
             .iter()
             .filter_map(|key| session.get(*key).and_then(Value::as_str))
@@ -151,12 +152,10 @@ pub(crate) fn forget_removed_worktrees(store: &Store, backend: &Backend, keep_wo
         if !removed.contains(&comparable_path(root)) {
             continue;
         }
-        for session in store.array("terminals") {
-            if session.get("workspaceId").and_then(Value::as_str) == Some(id.as_str()) {
-                let session_id = session.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-                let _ = backend.pty.kill(&session_id);
-                store.remove_entry("terminals", &session_id);
-            }
+        for session in workspace_sessions(store, &id) {
+            let session_id = session.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+            let _ = backend.pty.kill(&session_id);
+            store.remove_entry("terminals", &session_id);
         }
         store.remove_entry("workspaces", &id);
     }
@@ -169,7 +168,7 @@ pub(crate) fn stop_workspace(backend: &Backend, workspace_id: &str) -> Vec<Value
         if backend.pty.is_live(&id) {
             let _ = backend.pty.kill(&id);
         }
-        let _ = backend.store.update_entry("terminals", &id, |entry| {
+        let _ = backend.store.update_session(&id, |entry| {
             entry["status"] = json!("stopped");
         });
     }
@@ -223,11 +222,7 @@ fn string_paths(value: Option<&Value>) -> Vec<String> {
 }
 
 fn find_workspace(store: &Store, id: &str) -> Result<Value, String> {
-    store
-        .array("workspaces")
-        .into_iter()
-        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(id))
-        .ok_or_else(|| format!("Workspace not found: {id}"))
+    store.entry("workspaces", id).ok_or_else(|| format!("Workspace not found: {id}"))
 }
 
 /// A rescan refreshes detected data but must keep the user's own fields.
@@ -267,6 +262,12 @@ pub(crate) fn rescan_workspace(store: &Store, id: &str) -> Result<Value, String>
         merged["name"] = json!(name);
     }
     Ok(upsert_workspace(store, merged))
+}
+
+/// Two scans of a workspace that differ only in when they ran.
+fn same_scan(left: &Value, right: &Value) -> bool {
+    let (Some(left), Some(right)) = (left.as_object(), right.as_object()) else { return false };
+    left.len() == right.len() && left.iter().all(|(key, value)| key == "lastScanAt" || right.get(key) == Some(value))
 }
 
 /// findCandidatesFromPaths: detect each path (or its children when the path
@@ -458,12 +459,25 @@ pub fn now_ms() -> u128 {
 /// previous runner cannot overwrite the new run's status.
 pub(crate) fn begin_run(store: &Store, session_id: &str) -> String {
     let token = new_id("run");
-    let _ = store.update_entry("terminals", session_id, |entry| {
+    store.begin_run(&token);
+    let _ = store.update_session(session_id, |entry| {
         entry["status"] = json!("running");
         entry["exitCode"] = Value::Null;
         entry["runToken"] = json!(token);
     });
     token
+}
+
+/// Ends the run however its thread returns.
+struct ActiveRun {
+    store: Arc<Store>,
+    token: String,
+}
+
+impl Drop for ActiveRun {
+    fn drop(&mut self) {
+        self.store.end_run(&self.token);
+    }
 }
 
 fn owns_run(entry: &Value, token: &str) -> bool {
@@ -493,6 +507,7 @@ pub(crate) fn spawn_step(
     let output_app = app.clone();
     let output_store = Arc::clone(store);
     let output_id = session_id.to_string();
+    let exit_app = app.clone();
     let exit_store = Arc::clone(store);
     let exit_id = session_id.to_string();
     let exit_token = run_token.to_string();
@@ -509,14 +524,14 @@ pub(crate) fn spawn_step(
             env_remove: &env_remove,
         },
         Arc::new(move |_id: &str, chunk: &str| {
-            output_store.append_output(&output_id, chunk);
+            let end = output_store.append_output(&output_id, chunk);
             let _ = output_app.emit(
                 "terminals:output",
-                TerminalOutput { session_id: output_id.clone(), chunk: chunk.to_string() },
+                TerminalOutput { session_id: &output_id, chunk, end },
             );
         }),
         Arc::new(move |_id: &str, code: i32| {
-            let _ = exit_store.update_entry("terminals", &exit_id, |entry| {
+            let _ = exit_store.update_session(&exit_id, |entry| {
                 if !owns_run(entry, &exit_token) {
                     return;
                 }
@@ -532,7 +547,11 @@ pub(crate) fn spawn_step(
             });
             if let Some(exits) = &exits {
                 let _ = exits.send(code);
+                return;
             }
+            // No runner waits for this step, so the run ends here.
+            exit_store.end_run(&exit_token);
+            let _ = exit_app.emit("terminals:exit", TerminalExit { session_id: exit_id.clone(), exit_code: code, run_token: exit_token.clone() });
         }),
     )?;
     Ok(())
@@ -541,23 +560,24 @@ pub(crate) fn spawn_step(
 /// Run the steps of a plan in order, stopping at the first non-zero exit, and
 /// emit the session exit event when the run is over (like the Electron manager).
 pub(crate) fn run_steps(app: AppHandle, pty: PtyManager, store: Arc<Store>, session_id: String, steps: Vec<Value>, run_token: String) {
+    let _active = ActiveRun { store: Arc::clone(&store), token: run_token.clone() };
     let total = steps.len();
     for (index, step) in steps.into_iter().enumerate() {
         let (exit_tx, exit_rx) = std::sync::mpsc::channel();
         if spawn_step(&app, &pty, &store, &session_id, &step, Some(exit_tx), &run_token).is_err() {
-            let superseded = store.update_entry("terminals", &session_id, |entry| {
+            let superseded = store.update_session(&session_id, |entry| {
                 if owns_run(entry, &run_token) {
                     entry["status"] = json!("failed");
                 }
             }).is_none();
             if !superseded {
-                let _ = app.emit("terminals:exit", TerminalExit { session_id: session_id.clone(), exit_code: -1 });
+                let _ = app.emit("terminals:exit", TerminalExit { session_id: session_id.clone(), exit_code: -1, run_token: run_token.clone() });
             }
             return;
         }
         let code = exit_rx.recv().unwrap_or(-1);
         // A newer run (restart) took over: this one must stay silent.
-        let owned = store.array("terminals").iter().any(|entry| entry.get("id").and_then(Value::as_str) == Some(session_id.as_str()) && owns_run(entry, &run_token));
+        let owned = store.read("terminals", |sessions| sessions.iter().any(|entry| entry.get("id").and_then(Value::as_str) == Some(session_id.as_str()) && owns_run(entry, &run_token)));
         if !owned {
             return;
         }
@@ -565,12 +585,12 @@ pub(crate) fn run_steps(app: AppHandle, pty: PtyManager, store: Arc<Store>, sess
         if code == 0 && !last {
             continue;
         }
-        let _ = store.update_entry("terminals", &session_id, |entry| {
+        let _ = store.update_session(&session_id, |entry| {
             if owns_run(entry, &run_token) && entry.get("status").and_then(Value::as_str) != Some("stopped") {
                 entry["status"] = json!(if code == 0 { "exited" } else { "failed" });
             }
         });
-        let _ = app.emit("terminals:exit", TerminalExit { session_id: session_id.clone(), exit_code: code });
+        let _ = app.emit("terminals:exit", TerminalExit { session_id: session_id.clone(), exit_code: code, run_token: run_token.clone() });
         return;
     }
 }
@@ -578,9 +598,8 @@ pub(crate) fn run_steps(app: AppHandle, pty: PtyManager, store: Arc<Store>, sess
 pub(crate) fn start_terminal(app: &AppHandle, backend: &Backend, session_id: &str) -> Result<Value, String> {
     let session = backend
         .store
-        .array("terminals")
-        .into_iter()
-        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(session_id))
+        .sessions(|entry| entry.get("id").and_then(Value::as_str) == Some(session_id))
+        .pop()
         .ok_or_else(|| format!("Unknown terminal: {session_id}"))?;
     // Restart the whole plan (chains included) when it can be resolved; a
     // custom console only has its stored shell line.
@@ -589,7 +608,7 @@ pub(crate) fn start_terminal(app: &AppHandle, backend: &Backend, session_id: &st
         None
     } else {
         let workspace_id = session.get("workspaceId").and_then(Value::as_str).unwrap_or_default();
-        backend.store.array("workspaces").into_iter().find(|workspace| workspace.get("id").and_then(Value::as_str) == Some(workspace_id))
+        backend.store.entry("workspaces", workspace_id)
             .and_then(|workspace| crate::commands::resolve_run_plan(&workspace, command_id, session.get("worktreePath").and_then(Value::as_str)).ok().flatten())
     };
     let steps = plan
@@ -603,9 +622,11 @@ pub(crate) fn start_terminal(app: &AppHandle, backend: &Backend, session_id: &st
         })]);
     let title = plan.as_ref().and_then(|plan| plan.get("title")).cloned();
     if let Some(title) = title {
-        let _ = backend.store.update_entry("terminals", session_id, |entry| entry["title"] = title);
+        let _ = backend.store.update_session(session_id, |entry| entry["title"] = title);
     }
     let run_token = begin_run(&backend.store, session_id);
+    // Answer with the session as it is now: running, with the plan's title.
+    let session = backend.store.sessions(|entry| entry.get("id").and_then(Value::as_str) == Some(session_id)).pop().unwrap_or(session);
     let pty = backend.pty.clone();
     let store = Arc::clone(&backend.store);
     let app = app.clone();
@@ -621,9 +642,7 @@ pub(crate) fn run_command(app: &AppHandle, backend: &Backend, command_id: &str, 
     let workspace_id = command_id.split("::").next().unwrap_or_default();
     let workspace = backend
         .store
-        .array("workspaces")
-        .into_iter()
-        .find(|entry| entry.get("id").and_then(Value::as_str) == Some(workspace_id))
+        .entry("workspaces", workspace_id)
         .ok_or_else(|| format!("Unknown command: {command_id}"))?;
     let plan = crate::commands::resolve_run_plan(&workspace, command_id, worktree)?
         .ok_or_else(|| format!("Unable to resolve command: {command_id}"))?;
@@ -662,6 +681,7 @@ pub(crate) fn run_command(app: &AppHandle, backend: &Backend, command_id: &str, 
     });
     backend.store.push_entry("terminals", session.clone());
     let run_token = begin_run(&backend.store, &session_id);
+    let session = backend.store.sessions(|entry| entry.get("id").and_then(Value::as_str) == Some(&session_id)).pop().unwrap_or(session);
     let app = app.clone();
     let pty = backend.pty.clone();
     let store = Arc::clone(&backend.store);
@@ -776,14 +796,15 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
         }
         "workspaces.remove" => {
             let id = arg_str(0);
-            for session in store.array("terminals").iter().filter(|session| session.get("workspaceId").and_then(Value::as_str) == Some(id.as_str())) {
+            for session in workspace_sessions(store, &id) {
                 if let Some(session_id) = session.get("id").and_then(Value::as_str) {
                     let _ = backend.pty.kill(session_id);
                 }
             }
             store.remove_entry("workspaces", &id);
-            let terminals: Vec<Value> = store.array("terminals").into_iter().filter(|terminal| terminal.get("workspaceId").and_then(Value::as_str) != Some(id.as_str())).collect();
-            store.set("terminals", json!(terminals));
+            for session in workspace_sessions(store, &id) {
+                store.remove_entry("terminals", session.get("id").and_then(Value::as_str).unwrap_or_default());
+            }
             Ok(Value::Null)
         }
         "workspaces.toggleFavoriteCommand" => {
@@ -939,11 +960,7 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
             let input = arg(0);
             Ok(json!(candidates_from_paths(&string_paths(input.get("paths")))))
         }
-        "workspaces.getDetails" => Ok(store
-            .array("workspaces")
-            .into_iter()
-            .find(|entry| entry.get("id").and_then(Value::as_str) == Some(arg_str(0).as_str()))
-            .unwrap_or(Value::Null)),
+        "workspaces.getDetails" => Ok(store.entry("workspaces", &arg_str(0)).unwrap_or(Value::Null)),
         "workspaces.setOpenTarget" => {
             let target = arg(1);
             let valid = target.is_null() || target.as_str().map(|value| ["cursor", "vscode", "folder", "terminal"].contains(&value)).unwrap_or(false);
@@ -965,6 +982,8 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
                 for workspace in store.array("workspaces") {
                     let Some(id) = workspace.get("id").and_then(Value::as_str).map(str::to_string) else { continue };
                     match rescan_workspace(&store, &id) {
+                        // Most rescans find nothing new; don't make the UI redraw for those.
+                        Ok(updated) if same_scan(&workspace, &updated) => {}
                         Ok(updated) => {
                             let _ = app.emit("workspaces:updated", updated);
                         }
@@ -982,28 +1001,16 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
             Ok(Value::Null)
         }
         "commands.list" => {
-            let workspace = store
-                .array("workspaces")
-                .into_iter()
-                .find(|entry| entry.get("id").and_then(Value::as_str) == Some(arg_str(0).as_str()))
-                .unwrap_or(Value::Null);
+            let workspace = store.entry("workspaces", &arg_str(0)).unwrap_or(Value::Null);
             Ok(crate::commands::list_commands(&workspace))
         }
         "docker.list" => {
-            let workspace = store
-                .array("workspaces")
-                .into_iter()
-                .find(|entry| entry.get("id").and_then(Value::as_str) == Some(arg_str(0).as_str()))
-                .unwrap_or(Value::Null);
+            let workspace = store.entry("workspaces", &arg_str(0)).unwrap_or(Value::Null);
             Ok(crate::commands::list_docker(&workspace))
         }
         "git.getSummary" => {
             let id = arg_str(0);
-            let Some(workspace) = store
-                .array("workspaces")
-                .into_iter()
-                .find(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str()))
-            else {
+            let Some(workspace) = store.entry("workspaces", &id) else {
                 return Ok(Value::Null);
             };
             let root = workspace.get("rootPath").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -1016,22 +1023,14 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
             }
         }
         "links.list" => Ok(store
-            .array("workspaces")
-            .into_iter()
-            .find(|entry| entry.get("id").and_then(Value::as_str) == Some(arg_str(0).as_str()))
+            .entry("workspaces", &arg_str(0))
             .and_then(|entry| entry.get("quickLinks").cloned())
             .unwrap_or(json!([]))),
 
         "terminals.restore" => {
-            // A pty does not survive a restart; mark them stopped once so the
-            // stored status matches what the UI shows.
-            for session in store.array("terminals") {
-                if session.get("status").and_then(Value::as_str) == Some("running") {
-                    let id = session.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-                    let _ = store.update_entry("terminals", &id, |entry| entry["status"] = json!("stopped"));
-                }
-            }
-            Ok(json!(terminal_sessions(store)))
+            store.stop_orphaned_sessions();
+            // The only reply that carries the scrollback.
+            Ok(json!(store.array("terminals")))
         }
         "terminals.list" => Ok(json!(terminal_sessions(store))),
         // Restored sessions have no live pty until they are restarted; like the
@@ -1073,16 +1072,16 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
                 let _ = backend.pty.kill(&id);
             }
             Ok(store
-                .update_entry("terminals", &id, |entry| entry["status"] = json!("stopped"))
+                .update_session(&id, |entry| entry["status"] = json!("stopped"))
                 .unwrap_or(Value::Null))
         }
         "terminals.stopAll" => {
-            for session in store.array("terminals").iter().filter(|session| is_running(session)) {
+            for session in store.sessions(is_running) {
                 if let Some(id) = session.get("id").and_then(Value::as_str) {
                     if backend.pty.is_live(id) {
                         let _ = backend.pty.kill(id);
                     }
-                    let _ = store.update_entry("terminals", id, |entry| entry["status"] = json!("stopped"));
+                    let _ = store.update_session(id, |entry| entry["status"] = json!("stopped"));
                 }
             }
             Ok(json!(terminal_sessions(store)))
@@ -1096,17 +1095,17 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
             Ok(Value::Null)
         }
         "terminals.clear" => Ok(store
-            .update_entry("terminals", &arg_str(0), |entry| entry["buffer"] = json!(""))
+            .update_session(&arg_str(0), |entry| entry["buffer"] = json!(""))
             .unwrap_or(Value::Null)),
         "terminals.rename" => {
             let id = arg(0).get("sessionId").and_then(Value::as_str).unwrap_or_default().to_string();
             let title = arg(0).get("title").and_then(Value::as_str).unwrap_or_default().to_string();
             Ok(store
-                .update_entry("terminals", &id, |entry| entry["title"] = json!(title))
+                .update_session(&id, |entry| entry["title"] = json!(title))
                 .unwrap_or(Value::Null))
         }
         "terminals.togglePin" => Ok(store
-            .update_entry("terminals", &arg_str(0), |entry| {
+            .update_session(&arg_str(0), |entry| {
                 let pinned = entry.get("pinned").and_then(Value::as_bool).unwrap_or(false);
                 entry["pinned"] = json!(!pinned);
             })
@@ -1117,7 +1116,7 @@ pub fn dispatch(app: &AppHandle, backend: &Backend, channel: &str, args: &[Value
         "system.openInEditor" => open_editor(&arg_str(0), arg(1).as_str()),
         "system.openInTerminal" => open_terminal(&arg_str(0), store.get("settings").get("preferredExternalTerminal").and_then(Value::as_str).unwrap_or("auto")),
         "system.openWorkspace" => {
-            let workspace = store.array("workspaces").into_iter().find(|workspace| workspace.get("id").and_then(Value::as_str) == Some(arg_str(0).as_str()));
+            let workspace = store.entry("workspaces", &arg_str(0));
             let settings = store.get_settings();
             let requested = arg_str(1);
             let path = workspace.as_ref().map(|workspace| resolve_checkout(workspace, &requested)).unwrap_or(requested);

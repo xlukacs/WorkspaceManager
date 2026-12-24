@@ -1,5 +1,5 @@
 import { visibleConsoleSessions } from '@shared/navigation'
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from 'react'
+import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from 'react'
 import { Clipboard, Maximize2, Minimize2, Pencil, Pin, Play, Search, Square, Trash2, X } from 'lucide-react'
 import type { WorkspaceRecord, TerminalSession } from '@shared/types'
 import {
@@ -65,7 +65,7 @@ function ConsoleStatusBadge({ session }: { session: TerminalSession }) {
   )
 }
 
-export function TerminalDock({ workspace }: { workspace: WorkspaceRecord }) {
+export const TerminalDock = memo(function TerminalDock({ workspace }: { workspace: WorkspaceRecord }) {
   const terminalRef = useRef<XTerminalHandle | null>(null)
   const tabsRef = useRef<HTMLDivElement | null>(null)
   const renameInputRef = useRef<HTMLInputElement | null>(null)
@@ -551,4 +551,4 @@ export function TerminalDock({ workspace }: { workspace: WorkspaceRecord }) {
       )}
     </section>
   )
-}
+})

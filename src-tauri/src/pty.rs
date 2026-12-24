@@ -4,10 +4,86 @@
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 pub type OutputHandler = Arc<dyn Fn(&str, &str) + Send + Sync>;
 pub type ExitHandler = Arc<dyn Fn(&str, i32) + Send + Sync>;
+
+/// Output is delivered at most once per interval. Each delivery wakes the
+/// webview, so a chatty command used to cost one wake-up per read.
+const FLUSH_INTERVAL: Duration = Duration::from_millis(8);
+/// Unread output held per console. A full buffer pauses the reader, and with it
+/// the command, instead of queueing in memory without bound.
+const MAX_PENDING: usize = 128 * 1024;
+
+#[derive(Default)]
+struct PendingOutput {
+    bytes: Vec<u8>,
+    closed: bool,
+}
+
+/// Hands output from the thread reading the pty to the thread reporting it.
+#[derive(Default)]
+struct OutputPipe {
+    pending: Mutex<PendingOutput>,
+    changed: Condvar,
+}
+
+impl OutputPipe {
+    fn push(&self, bytes: &[u8]) {
+        let pending = self.pending.lock().unwrap();
+        let mut pending = self.changed.wait_while(pending, |pending| pending.bytes.len() >= MAX_PENDING).unwrap();
+        pending.bytes.extend_from_slice(bytes);
+        self.changed.notify_all();
+    }
+
+    fn close(&self) {
+        self.pending.lock().unwrap().closed = true;
+        self.changed.notify_all();
+    }
+
+    /// Report output until the pipe closes. The first bytes after a pause go out
+    /// immediately, so typing stays responsive; a stream is then batched.
+    fn drain(&self, mut report: impl FnMut(&str)) {
+        let mut batch: Vec<u8> = Vec::new();
+        loop {
+            let closed = {
+                let pending = self.pending.lock().unwrap();
+                let mut pending = self.changed.wait_while(pending, |pending| pending.bytes.is_empty() && !pending.closed).unwrap();
+                batch.append(&mut pending.bytes);
+                pending.closed
+            };
+            self.changed.notify_all();
+            // A character split between two reads waits for its other half.
+            let complete = if closed { batch.len() } else { complete_utf8_length(&batch) };
+            if complete > 0 {
+                report(&String::from_utf8_lossy(&batch[..complete]));
+                batch.drain(..complete);
+            }
+            if closed {
+                return;
+            }
+            std::thread::sleep(FLUSH_INTERVAL);
+        }
+    }
+}
+
+/// Length of `bytes` without an unfinished UTF-8 character at the end.
+fn complete_utf8_length(bytes: &[u8]) -> usize {
+    for back in 1..=bytes.len().min(3) {
+        let index = bytes.len() - back;
+        let width = match bytes[index] {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            0x80..=0xBF => continue,
+            _ => 1,
+        };
+        return if width > back { index } else { bytes.len() };
+    }
+    bytes.len()
+}
 
 struct PtySession {
     master: Box<dyn MasterPty + Send>,
@@ -147,14 +223,23 @@ impl PtyManager {
         let sessions = Arc::clone(&self.sessions);
         let cleanup_id = id.clone();
         std::thread::spawn(move || {
+            let pipe = Arc::new(OutputPipe::default());
+            let reporter = {
+                let pipe = Arc::clone(&pipe);
+                let id = id.clone();
+                std::thread::spawn(move || pipe.drain(|chunk| on_output(&id, chunk)))
+            };
             let mut buffer = [0u8; 8192];
             loop {
                 match reader.read(&mut buffer) {
                     // EIO after the child exits ends the stream on Unix.
                     Ok(0) | Err(_) => break,
-                    Ok(read) => on_output(&id, &String::from_utf8_lossy(&buffer[..read])),
+                    Ok(read) => pipe.push(&buffer[..read]),
                 }
             }
+            // The exit is reported after the last of the output.
+            pipe.close();
+            let _ = reporter.join();
             let code = child.wait().map(|status| status.exit_code() as i32).unwrap_or(-1);
             // Forget the session so a later kill can never signal a recycled pid.
             if let Ok(mut sessions) = sessions.lock() {
@@ -259,6 +344,43 @@ mod tests {
         harness.manager.write("test", "echo round-trip-ok\nexit 3\n").expect("write");
         assert_eq!(harness.exits.recv_timeout(Duration::from_secs(10)).expect("exit event"), 3);
         assert!(harness.output.lock().unwrap().contains("round-trip-ok"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn batches_a_flood_without_losing_or_splitting_output() {
+        let manager = PtyManager::default();
+        let chunks = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (exit_tx, exits) = mpsc::channel();
+        let collected = Arc::clone(&chunks);
+        let args = vec!["--norc".to_string(), "-c".to_string(), "for i in $(seq 1 20000); do echo \"$i é✓😀\"; done".to_string()];
+        manager
+            .spawn(
+                SpawnOptions { id: "flood", shell: "bash", args, cwd: "/tmp", cols: 80, rows: 24, env: &[], env_remove: &[] },
+                Arc::new(move |_id, chunk| collected.lock().unwrap().push(chunk.to_string())),
+                Arc::new(move |_id, code| {
+                    let _ = exit_tx.send(code);
+                })
+            )
+            .expect("spawn");
+        assert_eq!(exits.recv_timeout(Duration::from_secs(20)).expect("exit event"), 0);
+        // Everything arrived before the exit was reported.
+        let chunks = chunks.lock().unwrap();
+        let output = chunks.concat();
+        assert!(!output.contains('\u{FFFD}'));
+        let expected: String = (1..=20000).map(|line| format!("{line} é✓😀\r\n")).collect();
+        assert_eq!(output, expected);
+        assert!(chunks.len() < 2000, "{} deliveries", chunks.len());
+    }
+
+    #[test]
+    fn finds_unfinished_characters_at_the_end() {
+        assert_eq!(complete_utf8_length(b"plain"), 5);
+        assert_eq!(complete_utf8_length("né".as_bytes()), 3);
+        assert_eq!(complete_utf8_length(&"né".as_bytes()[..2]), 1);
+        assert_eq!(complete_utf8_length(&"a😀".as_bytes()[..4]), 1);
+        assert_eq!(complete_utf8_length(&[b'a', 0xFF]), 2);
+        assert_eq!(complete_utf8_length(&[]), 0);
     }
 
     #[test]

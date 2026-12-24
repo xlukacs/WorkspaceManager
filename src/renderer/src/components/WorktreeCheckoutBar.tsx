@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { ChevronDown, ChevronUp, GitBranch, Search, X } from 'lucide-react'
 import type { GitWorktree, WorkspaceRecord } from '@shared/types'
 import {
@@ -16,11 +16,14 @@ import {
 } from '@shared/worktreeCheckout'
 import { useAppStore } from '@renderer/store/useAppStore'
 
+/** Reading `document.fonts.ready` forces a layout, so stop asking once the UI font is in. */
+let fontsLoaded = false
+
 interface WorktreeCheckoutBarProps {
   workspace: WorkspaceRecord
 }
 
-export function WorktreeCheckoutBar({ workspace }: WorktreeCheckoutBarProps) {
+export const WorktreeCheckoutBar = memo(function WorktreeCheckoutBar({ workspace }: WorktreeCheckoutBarProps) {
   const selectedWorktreePath = useAppStore((state) => state.getSelectedWorktreePath(workspace.id))
   const setSelectedWorktree = useAppStore((state) => state.setSelectedWorktree)
   const terminals = useAppStore((state) => state.terminals)
@@ -94,25 +97,27 @@ export function WorktreeCheckoutBar({ workspace }: WorktreeCheckoutBarProps) {
       )
     }
 
-    // Measure after the switch has painted: a synchronous layout read here
-    // delayed every workspace switch.
-    let frame = requestAnimationFrame(fit)
     let disposed = false
     // Chip widths change once the UI font finishes loading.
-    void document.fonts?.ready.then(() => {
-      if (!disposed) fit()
-    })
+    if (!fontsLoaded) {
+      void document.fonts?.ready.then(() => {
+        fontsLoaded = true
+        if (!disposed) fit()
+      })
+    }
     if (typeof ResizeObserver === 'undefined') {
+      const frame = requestAnimationFrame(fit)
       return () => {
         disposed = true
         cancelAnimationFrame(frame)
       }
     }
+    // Observing also reports the current size, right after the browser's own
+    // layout: measuring any earlier forced a second one on every switch.
     const observer = new ResizeObserver(fit)
     observer.observe(row)
     return () => {
       disposed = true
-      cancelAnimationFrame(frame)
       observer.disconnect()
     }
   }, [prioritized])
@@ -259,4 +264,4 @@ export function WorktreeCheckoutBar({ workspace }: WorktreeCheckoutBarProps) {
       )}
     </div>
   )
-}
+})
